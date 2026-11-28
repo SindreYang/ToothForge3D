@@ -95,10 +95,12 @@ def get_margin_meshes(
     for index, gt_coords_cpu in enumerate(batch["fdg_coords"]):
         coords = gt_coords_cpu.to(cache["volume"].device, non_blocking=True)
         view = {
-            "volume": cache["volume"][index:index+1],
-            "global": cache["global"][index:index+1],
-            "size": cache["size"][index:index+1],
-            "scale_mm": cache["scale_mm"][index:index+1],
+            # BF16 主前向结束后，此处使用 FP32 查询完整几何；
+            # float() 不切断反向传播，兼容 FP32 的 local_head 参数。
+            "volume": cache["volume"][index:index+1].float(),
+            "global": cache["global"][index:index+1].float(),
+            "size": cache["size"][index:index+1].float(),
+            "scale_mm": cache["scale_mm"][index:index+1].float(),
         }
         predicted_offsets = []
         for start in range(0, len(coords), 8192):

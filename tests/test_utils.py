@@ -630,3 +630,22 @@ def test_verified_open_crown_keeps_valid_source_exact():
     actual_v, actual_f = converter.get_verified_open_crown(v,f,margin)
     assert np.array_equal(expected_v,actual_v)
     assert np.array_equal(expected_f,actual_f)
+
+
+def test_chunked_segment_distance_matches_dense_values_and_gradients():
+    """精确最近线段查询分块前后距离与梯度一致，含跨分块候选。"""
+    generator = torch.Generator().manual_seed(19)
+    points = torch.randn(269, 3, generator=generator, requires_grad=True)
+    edges = torch.randn(1051, 2, 3, generator=generator, requires_grad=True)
+    a, b = edges.unbind(1)
+    delta = b - a
+    rel = points[:, None] - a[None]
+    t = (rel * delta).sum(-1) / delta.square().sum(-1).clamp_min(1e-12)
+    dense = torch.linalg.vector_norm(rel - t.clamp(0,1)[...,None]*delta, dim=-1).min(1).values
+    compact = CrownFDGLoss._point_to_segments(points,edges)
+    assert torch.allclose(compact,dense,atol=1e-6,rtol=1e-5)
+    gd = torch.autograd.grad(dense.sum(),(points,edges))
+    gc = torch.autograd.grad(compact.sum(),(points,edges))
+    for x,y in zip(gd,gc):
+        assert torch.isfinite(y).all()
+        assert torch.allclose(x,y,atol=1e-5,rtol=1e-5)

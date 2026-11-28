@@ -93,15 +93,35 @@ class CrownFDGLoss(nn.Module):
 
     @staticmethod
     def _point_to_segments(points: Tensor, edges: Tensor) -> Tensor:
-        """有限线段欧氏距离，支持对预测 Mesh 顶点求导。"""
-        a, b = edges[:, 0], edges[:, 1]
+        """精确最近线段距离；分块搜索索引，仅对选中线段构建梯度图。
+
+        非平局位置与全矩阵 min 的梯度等价，平局保留首个线段。
+        不对所有点与线段组合保留反向传播中间量。
+        """
+        if not len(points) or not len(edges):
+            raise ValueError("点到线段距离要求非空输入")
+        points, edges = points.float(), edges.float()
+        indices = []
+        with torch.no_grad():
+            for p in points.split(256):
+                best = torch.full((len(p),), float("inf"), device=p.device)
+                best_id = torch.zeros(len(p), dtype=torch.long, device=p.device)
+                for start in range(0, len(edges), 1024):
+                    a, b = edges[start:start+1024].unbind(dim=1)
+                    delta = b - a
+                    relative = p[:, None] - a[None]
+                    t = (relative * delta[None]).sum(-1) / delta.square().sum(-1).clamp_min(1e-12)
+                    distance = (relative - t.clamp(0, 1)[..., None] * delta[None]).square().sum(-1)
+                    value, index = distance.min(dim=1)
+                    update = value < best
+                    best = torch.where(update, value, best)
+                    best_id = torch.where(update, index + start, best_id)
+                indices.append(best_id)
+        a, b = edges[torch.cat(indices)].unbind(dim=1)
         delta = b - a
-        t = ((points[:, None] - a[None]) * delta[None]).sum(-1)
-        t = t / delta.square().sum(-1).clamp_min(1e-12)[None]
-        projected = a[None] + t.clamp(0, 1)[..., None] * delta[None]
-        return torch.linalg.vector_norm(
-            points[:, None] - projected, dim=-1,
-        ).min(dim=1).values
+        relative = points - a
+        t = (relative * delta).sum(-1) / delta.square().sum(-1).clamp_min(1e-12)
+        return torch.linalg.vector_norm(relative - t.clamp(0, 1)[:, None] * delta, dim=-1)
 
     def get_margin_loss(
         self, vertices: Tensor, faces: Tensor, margin_line: Tensor,

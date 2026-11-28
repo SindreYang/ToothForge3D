@@ -72,7 +72,13 @@ jobs:
             persist_only=false
             diagnostic_only=false
           fi
+          loss_only=false
+          if git log -1 --format=%B | grep -Fxq '[stage3-loss]'; then
+            model_only=true
+            loss_only=true
+          fi
           echo "model_only=$model_only" >> "$GITHUB_OUTPUT"
+          echo "loss_only=$loss_only" >> "$GITHUB_OUTPUT"
           if [[ ! -x "$python" || ! -e "$db" ]]; then
             echo "::error::Existing project Python or local LMDB is not accessible to the runner."
             exit 1
@@ -196,7 +202,7 @@ jobs:
           "$TF_PYTHON" -m tests.diagnose_remaining >"$TF_RESULTS/diagnostic.log" 2>&1
           cat "$TF_RESULTS/diagnostic_aggregate.json"
       - name: Stage 2 model acceptance using checked local data
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -219,5 +225,25 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::error::Model regression failed before report; inspect local model.log."
+          fi
+          exit "$status"
+      - name: Stage 3 real CUDA loss and gradient acceptance
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.loss_only == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/prepare_ptv3_wheels.sh
+          set +e
+          "$TF_PYTHON" -m pytest -q --tb=short tests/test_fdg_model.py tests/test_utils.py tests/test_train_fdg.py >"$TF_RESULTS/loss_unit.log" 2>&1
+          unit_status=$?
+          tail -n 50 "$TF_RESULTS/loss_unit.log"
+          if [[ "$unit_status" != 0 ]]; then exit "$unit_status"; fi
+          "$TF_PYTHON" -m tests.run_loss_regression >"$TF_RESULTS/loss.log" 2>&1
+          status=$?
+          set -e
+          if [[ -f "$TF_RESULTS/loss_aggregate.json" ]]; then
+            cat "$TF_RESULTS/loss_aggregate.json"
+          else
+            echo "::error::Loss regression failed before report; inspect local loss.log."
           fi
           exit "$status"
