@@ -286,4 +286,8 @@ def test_unlabeled_scan_with_provided_frame_retains_points():
     assert np.array_equal(record["view_mask"], [True, True, True])
     assert record["jaw_present"]
     assert np.all(record["jaw_labels"] == 17)
-    assert np.allclose(get_world_vertices(record["jaw_points"][:, :3], case.world_to_local_transform), vertices)
+    # FP32 毫米坐标往返允许 1e-6 mm 的舍入误差，不改变坐标算法。
+    restored = get_world_vertices(record["jaw_points"][:, :3], case.world_to_local_transform)
+    assert np.max(np.abs(restored - vertices)) <= 1e-6
+    local = restored @ case.world_to_local_transform[:3, :3].T + case.world_to_local_transform[:3, 3]
+    assert np.max(np.abs(local - record["jaw_points"][:, :3])) <= 1e-6

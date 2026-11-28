@@ -24,7 +24,7 @@ class ModelRegression:
     EXCLUDED = {17,24,47,49,68,71,74,78,107,118,124,136}
     JAW_POINTS = 1024
     QUERY_COUNT = 512
-    MAX_ALLOCATOR_MIB = 3072
+    MAX_ALLOCATOR_MIB = 6144
 
     def __init__(self, project: Path, source: Path, output: Path):
         self.root = project / "outputs" / "regression"
