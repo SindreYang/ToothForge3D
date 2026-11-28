@@ -20,3 +20,5 @@ data/
 
 # Local compiled wheels; do not commit large machine-specific binaries.
 /wheels/
+
+*.db-lock

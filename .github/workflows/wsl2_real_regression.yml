@@ -67,7 +67,7 @@ jobs:
           model_only=false
           if git log -1 --format=%B | grep -Fxq '[stage2-model]'; then
             changed="$(git diff --name-only HEAD^ HEAD)"
-            if [[ -n "$changed" ]] && ! grep -Ev '^(tests/run_model_regression\.py|tests/run_wsl2_regression\.py|src/model\.py|\.github/workflows/wsl2_real_regression\.yml|README\.md)$' <<<"$changed"; then
+            if [[ -n "$changed" ]] && ! grep -Ev '^(tests/run_model_regression\.py|tests/run_wsl2_regression\.py|src/model\.py|\.github/workflows/wsl2_real_regression\.yml|README\.md|\.gitignore|datasets/first_record\.json|wheels/[^/]+/[^/]+)$' <<<"$changed"; then
               model_only=true
             fi
           fi
