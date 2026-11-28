@@ -22,6 +22,9 @@ class ModelRegression:
 
     SOURCE_RUN = "46137612998-1"
     EXCLUDED = {17,24,47,49,68,71,74,78,107,118,124,136}
+    JAW_POINTS = 1024
+    QUERY_COUNT = 512
+    MAX_ALLOCATOR_MIB = 3072
 
     def __init__(self, project: Path, source: Path, output: Path):
         self.root = project / "outputs" / "regression"
@@ -124,6 +127,7 @@ class ModelRegression:
             raise AssertionError("明确指定尺寸未被保留")
         return {"seconds":round(time.perf_counter()-started,4),
                 "peak_allocated_mib":round(torch.cuda.max_memory_allocated()/2**20,2),
+                "peak_reserved_mib":round(torch.cuda.max_memory_reserved()/2**20,2),
                 "batch_size":b,"queries":n,"dtype":"bf16" if bf16 else "fp32",
                 "mode":"train_forward" if train_mode else "eval"}
 
@@ -158,9 +162,24 @@ class ModelRegression:
         try:
             indices = self.check_data()
             stage = "load_model"
+            # 本机只跑通生产结构；不为冒烟测试降低 FDG 分辨率或网络通道。
+            # 为桌面/其他进程保留至少30%当前可用显存，限制PyTorch缓存分配器。
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+            budget = min(self.MAX_ALLOCATOR_MIB * 2**20, int(free_bytes * .70))
+            self.report.update(gpu=torch.cuda.get_device_name(0),
+                total_vram_mib=round(total_bytes/2**20,2),
+                initial_free_vram_mib=round(free_bytes/2**20,2),
+                allocator_budget_mib=round(budget/2**20,2),
+                smoke_batch_size=1, smoke_jaw_points=self.JAW_POINTS,
+                smoke_query_count=self.QUERY_COUNT, fdg_resolution=128,
+                coarse_resolution=32, optimizer_steps=0)
+            if budget < 1024 * 2**20:
+                raise RuntimeError("可用显存不足，停止冒烟测试，避免占满本机显存")
+            torch.cuda.set_per_process_memory_fraction(budget/total_bytes, device=0)
             torch.manual_seed(1024)
             torch.cuda.manual_seed_all(1024)
-            dataset = FDGDataset(self.database, query_count=2048, jaw_points=2048, augment=False)
+            dataset = FDGDataset(self.database, query_count=self.QUERY_COUNT,
+                                 jaw_points=self.JAW_POINTS, augment=False)
             first, second = dataset[indices[0]], dataset[indices[len(indices)//2]]
             # 使用真实离线裁剪的视图，而非伪造随机特征。
             cropped = {k:v.clone() if torch.is_tensor(v) else v for k,v in first.items()}
@@ -176,7 +195,7 @@ class ModelRegression:
                     labels = condition["jaw_labels"]
                     present = bool(condition["jaw_present"])
                     if present:
-                        ids = np.random.default_rng(1024).choice(len(jaw),2048,replace=len(jaw)<2048)
+                        ids = np.random.default_rng(1024).choice(len(jaw), self.JAW_POINTS, replace=len(jaw)<self.JAW_POINTS)
                         sample["jaw_points"] = torch.as_tensor(jaw[ids],dtype=torch.float32)
                         sample["jaw_labels"] = torch.as_tensor(labels[ids],dtype=torch.long)
                     else:
@@ -197,12 +216,15 @@ class ModelRegression:
             self.report.update(gpu=torch.cuda.get_device_name(0),
                                parameters=sum(p.numel() for p in model.parameters()),
                                bf16_supported=torch.cuda.is_bf16_supported())
-            tests=[("full_fp32",lambda:self.check_forward(model,"full_fp32",[first,second])),
-                   ("cropped_unknown_and_preparation_fp32",lambda:self.check_forward(model,"cropped",[cropped,preparation])),
+            tests=[("full_fp32",lambda:self.check_forward(model,"full_fp32",[first])),
+                   ("second_full_fp32",lambda:self.check_forward(model,"second",[second])),
+                   ("cropped_unknown_fp32",lambda:self.check_forward(model,"cropped",[cropped])),
+                   ("preparation_fp32",lambda:self.check_forward(model,"preparation",[preparation])),
                    ("masked_condition_invariance",lambda:self.check_invariance(model,preparation)),
-                   ("train_forward_fp32",lambda:self.check_forward(model,"train",[first,cropped],train_mode=True))]
+                   ("train_forward_fp32",lambda:self.check_forward(model,"train",[first],train_mode=True))]
             if self.report["bf16_supported"]:
-                tests.append(("train_forward_bf16",lambda:self.check_forward(model,"bf16",[first,preparation],bf16=True,train_mode=True)))
+                tests.append(("train_forward_bf16",lambda:self.check_forward(model,"bf16",[first],bf16=True,train_mode=True)))
+                tests.append(("preparation_bf16",lambda:self.check_forward(model,"prep_bf16",[preparation],bf16=True,train_mode=True)))
             for name,test in tests:
                 stage=name
                 try:
@@ -213,8 +235,9 @@ class ModelRegression:
                     self.report["checks"].append({"name":name,"passed":False,"error_type":type(exc).__name__})
                     if isinstance(exc,torch.cuda.OutOfMemoryError):
                         torch.cuda.empty_cache()
+                torch.cuda.empty_cache()
                 self.save()
-            self.report["passed"]=all(c["passed"] for c in self.report["checks"])
+            self.report["passed"]=bool(self.report["checks"]) and all(c["passed"] for c in self.report["checks"])
         except Exception as exc:
             traceback.print_exc()
             self.report["fatal"]={"stage":stage,"error_type":type(exc).__name__}
