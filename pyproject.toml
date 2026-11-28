@@ -19,9 +19,11 @@ dependencies = [
 ptv3 = [
     "addict==2.4.0",
     "scipy>=1.18",
-    "torch-scatter==2.1.2+pt27cu128; sys_platform == 'win32'",
+    "torch-scatter==2.1.2+pt27cu128; sys_platform == 'win32' or sys_platform == 'linux'",
     "cumm-cu128 @ https://github.com/SindreYang/sindre_ext/releases/download/1.0.0/cumm_cu128-0.9.1-cp312-cp312-win_amd64.whl ; sys_platform == 'win32'",
     "spconv-cu128 @ https://github.com/SindreYang/sindre_ext/releases/download/1.0.0/spconv_cu128-2.4.1-cp312-cp312-win_amd64.whl ; sys_platform == 'win32'",
+    "cumm-cu128 @ https://github.com/SindreYang/sindre_ext/releases/download/1.0.0/cumm_cu128-0.9.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "spconv-cu128 @ https://github.com/SindreYang/sindre_ext/releases/download/1.0.0/spconv_cu128-2.4.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 [tool.setuptools.packages.find]

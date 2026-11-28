@@ -57,7 +57,7 @@ ensure_wheel() {
 }
 ensure_wheel addict addict==2.4.0 ""
 ensure_wheel torch-scatter torch-scatter==2.1.2+pt27cu128 https://data.pyg.org/whl/torch-2.7.1+cu128.html
-# PyPI 官方 Linux CUDA12.6 wheel; CUDA12.x minor compatibility, actual CUDA op required below.
+# 优先复用 Sindre 扩展库 Release 1.0.0 的配套 CUDA12.8 Linux wheel。
 if ! "$py" -c 'import importlib.util; raise SystemExit(0 if importlib.util.find_spec("spconv") else 1)'; then
   # 不升级已存在的公共库；仅补足 spconv/cumm 的 Python 运行依赖。
   ensure_wheel pccm pccm==0.4.16 ""
@@ -68,8 +68,9 @@ if ! "$py" -c 'import importlib.util; raise SystemExit(0 if importlib.util.find_
   ensure_wheel lark lark ""
   ensure_wheel portalocker portalocker ""
   ensure_wheel ninja ninja ""
-  ensure_wheel cumm-cu126 cumm-cu126==0.7.11 ""
-  ensure_wheel spconv-cu126 spconv-cu126==2.3.8 ""
+  release=https://github.com/SindreYang/sindre_ext/releases/download/1.0.0
+  ensure_wheel cumm-cu128 "$release/cumm_cu128-0.9.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl" ""
+  ensure_wheel spconv-cu128 "$release/spconv_cu128-2.4.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl" ""
 fi
 # Import and execute a tiny sparse convolution/scatter on CUDA, not a fake encoder.
 "$py" - <<'PY'
