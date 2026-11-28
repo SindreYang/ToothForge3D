@@ -256,9 +256,24 @@ class RealCrownRegression:
             self.summary["fatal"] = self.get_error("read_source", exc)
             self.save_summary()
         self.check_preprocess()
+        # 用户确认：只排除明确的不可定向与源冠自交病例，不强制修复所有源数据。
+        # 固定本次全牙_5.db 验收清单；其他新失败不得自动豁免。
+        approved = {17, 24, 47, 49, 68, 71, 74, 78, 107, 118, 124, 136}
+        failures = {c["case_index"]: c for c in self.summary["case_results"] if not c["passed"]}
+        accepted_exclusions = (
+            self.database.name == "全牙_5.db" and self.summary["source_cases"] == 140
+            and set(failures) <= approved
+            and all(c.get("error_type") == "ValueError" and
+                    c.get("stage") == ("open_crown" if i == 107 else "case_frame")
+                    for i, c in failures.items())
+        )
+        eligible = self.summary["roundtrip_pass"]
+        self.summary["approved_excluded_cases"] = len(failures) if accepted_exclusions else 0
+        self.summary["full_source_coverage"] = eligible == self.summary["source_cases"]
         passed = (self.summary["tested"] == self.summary["source_cases"] == self.max_cases
-                  and self.summary["roundtrip_pass"] == self.summary["tested"]
-                  and self.summary["preprocess"].get("original_records") == self.summary["tested"]
+                  and (not failures or accepted_exclusions)
+                  and eligible + len(failures) == self.summary["tested"]
+                  and self.summary["preprocess"].get("original_records") == eligible
                   and self.summary["preprocess"].get("status") == "passed"
                   and self.summary["preprocess"].get("augmented_records", 0) > 0
                   and self.summary["preprocess"].get("scan_conditions_checked", 0) > 0)
