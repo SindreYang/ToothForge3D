@@ -20,15 +20,7 @@ class DummyCondition(nn.Module):
     def forward(self, **kwargs):
         views = kwargs["view_features"]
         jaw = kwargs["jaw"].float()
-        size = kwargs["size"]
         margin = kwargs["margin_line"]
-        x = torch.cat(
-            (views.mean(dim=(1, 2, 3))[:, None],
-             jaw[:, None], size.mean(dim=1)[:, None],
-             margin.square().mean(dim=(1, 2))[:, None],
-             torch.ones_like(jaw)[:, None]),
-            dim=-1,
-        )
         guessed = torch.stack((
             kwargs["margin_line"].amax(1)[:, 0] - kwargs["margin_line"].amin(1)[:, 0] + 3,
             kwargs["margin_line"].amax(1)[:, 1] - kwargs["margin_line"].amin(1)[:, 1] + 3,
@@ -37,9 +29,17 @@ class DummyCondition(nn.Module):
         size = kwargs.get("size")
         known = kwargs.get("size_known")
         if known is None:
-            known = torch.full((len(guessed),), size is not None, dtype=torch.bool)
+            known = torch.full((len(guessed),), size is not None, dtype=torch.bool, device=guessed.device)
         effective = torch.where(
             known[:, None], size if size is not None else guessed, guessed,
+        )
+        # Mock 与真实 MCDG 的尺寸掩码契约一致；隐藏 GT 不参与任何特征。
+        x = torch.cat(
+            (views.mean(dim=(1, 2, 3))[:, None],
+             jaw[:, None], effective.mean(dim=1)[:, None],
+             margin.square().mean(dim=(1, 2))[:, None],
+             torch.ones_like(jaw)[:, None]),
+            dim=-1,
         )
         return {"global_condition": self.projection(x),
                 "effective_size": effective, "predicted_size": guessed,

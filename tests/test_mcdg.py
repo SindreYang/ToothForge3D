@@ -124,3 +124,25 @@ def test_masked_view_and_unknown_teeth_are_valid_conditions():
     assert not before["mask"][0, :4].any()
     assert before["mask"][0, 4:6].all()
     assert torch.isfinite(before["global_condition"]).all()
+
+
+def test_production_model_unknown_size_end_to_end():
+    """使用实际 MCDG 与 FDG 解码头，避免仅验证 Mock 尺寸掩码。"""
+    from src.model import LightFDGModel, LightFDGConfig
+    torch.manual_seed(21)
+    model = LightFDGModel(get_model(), LightFDGConfig(
+        resolution=8, coarse_resolution=4, hidden_dim=32, base_channels=8,
+        query_hidden_dim=24, max_coarse_cells=64, max_output_cells=512,
+    )).eval()
+    batch = get_inputs()
+    coords = torch.randint(0, 8, (2, 32, 3))
+    batch["size_known"] = torch.zeros(2, dtype=torch.bool)
+    changed = dict(batch, size=batch["size"] * 10.)
+    absent = {k: v for k, v in batch.items() if k not in ("size", "size_known")}
+    with torch.no_grad():
+        a, b, c = (model(item, coords) for item in (batch, changed, absent))
+        for field in ("coarse_logits", "fine_logits", "dual_offsets", "intersected_logits", "size"):
+            assert torch.allclose(a[field], b[field], atol=1e-6, rtol=1e-6)
+            assert torch.allclose(a[field], c[field], atol=1e-6, rtol=1e-6)
+        result = model.predict(absent)
+        assert len(result) == 2
