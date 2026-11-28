@@ -82,6 +82,12 @@ jobs:
             model_only=true
             train_only=true
           fi
+          infer_only=false
+          if git log -1 --format=%B | grep -Fxq '[stage5-infer]'; then
+            model_only=true
+            infer_only=true
+          fi
+          echo "infer_only=$infer_only" >> "$GITHUB_OUTPUT"
           echo "model_only=$model_only" >> "$GITHUB_OUTPUT"
           echo "loss_only=$loss_only" >> "$GITHUB_OUTPUT"
           echo "train_only=$train_only" >> "$GITHUB_OUTPUT"
@@ -208,7 +214,7 @@ jobs:
           "$TF_PYTHON" -m tests.diagnose_remaining >"$TF_RESULTS/diagnostic.log" 2>&1
           cat "$TF_RESULTS/diagnostic_aggregate.json"
       - name: Stage 2 model acceptance using checked local data
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -271,5 +277,26 @@ jobs:
             cat "$TF_RESULTS/train_aggregate.json"
           else
             echo "::error::Training smoke failed before report; inspect local train.log."
+          fi
+          exit "$status"
+      - name: Stage 5 autonomous inference and delivery safety
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.infer_only == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/prepare_ptv3_wheels.sh
+          "$TF_PYTHON" -m pytest -q --tb=short tests/test_infer.py tests/test_fdg_model.py
+          cmd=("$TF_PYTHON" -m tests.run_infer_regression)
+          if command -v xvfb-run >/dev/null && [[ -z "${DISPLAY:-}" ]]; then
+            cmd=(xvfb-run -a "${cmd[@]}")
+          fi
+          set +e
+          "${cmd[@]}" >"$TF_RESULTS/infer.log" 2>&1
+          status=$?
+          set -e
+          if [[ -f "$TF_RESULTS/infer_aggregate.json" ]]; then
+            cat "$TF_RESULTS/infer_aggregate.json"
+          else
+            echo "::error::Inference regression failed before report; inspect local infer.log."
           fi
           exit "$status"
