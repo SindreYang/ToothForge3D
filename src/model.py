@@ -353,8 +353,8 @@ class LightFDGConfig:
     hidden_dim: int = 128
     base_channels: int = 24
     query_hidden_dim: int = 128
-    max_coarse_cells: int = 512
-    max_output_cells: int = 16000
+    max_coarse_cells: int = 2048
+    max_output_cells: int = 24576
     structure_threshold: float = 0.50
     fine_threshold: float = 0.50
     padding_ratio: float = 0.08
@@ -608,13 +608,15 @@ class LightFDGModel(nn.Module):
             if not len(coords):
                 result.append({"coords":coords, "valid":False})
                 continue
-            one = self.predict_at_coords(
-                {"volume":cache["volume"][i:i+1],
-                 "global":cache["global"][i:i+1],
-                     "size":cache["size"][i:i+1],
-                     "scale_mm":cache["scale_mm"][i:i+1]},
-                coords[None],
-            )
+            # 最终几何查询也分块，保持大冠预测显存有界。
+            view = {"volume":cache["volume"][i:i+1],
+                    "global":cache["global"][i:i+1],
+                    "size":cache["size"][i:i+1],
+                    "scale_mm":cache["scale_mm"][i:i+1]}
+            parts = [self.predict_at_coords(view, part[None])
+                     for part in coords.split(8192)]
+            one = {key: torch.cat([p[key] for p in parts], dim=1)
+                   for key in ("dual_offsets", "intersected_logits")}
             result.append({
                 "coords": coords,
                 "dual_offsets": one["dual_offsets"][0],

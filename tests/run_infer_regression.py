@@ -93,18 +93,29 @@ class InferRegression(ModelRegression):
         error=float(np.abs(restored-local).max())
         if error>1e-4:
             raise AssertionError("颈缘线局部与世界坐标往返不一致")
+        # 阶段1已确认真实边界来源；这里仅复用原始输入标注模拟用户，
+        # 不把缓存中已重采样的线再次当成原始线，也不强制覆盖自动原点。
+        with Reader(str(self.source)) as reader:
+            raw=dict(reader[int(row["source_case_index"])])
+        for key in ("local_frame","view_features","view_mask","view_scale_mm","frame_source"):
+            raw.pop(key,None)
+        reference= DentalCase(raw)
+        if reference.margin_source_points is None:
+            raise ValueError("原始颈缘线不可用")
         args={"index":int(row["source_case_index"]),"target_fdi":int(row["source_fdi"]),
-              "margin_line":world,"local_frame":np.asarray(row["local_frame"],dtype=np.float32)}
+              "margin_line":reference.margin_source_points}
+        del reference,raw
         data=get_case(self.source,**args)
         if "design_mesh" in data or "size_mm" in data or "view_features" in data:
             raise AssertionError("真实设计冠条件泄漏")
         case=DentalCase(data,inference=True)
         frame_error=float(np.abs(case.world_to_local_transform-transform).max())
-        if frame_error>1e-3:
-            raise AssertionError("真实扫描推理坐标与缓存坐标不一致")
         self.report["autonomous_input"]={"gt_removed":True,"explicit_size":False,
-              "coordinate_roundtrip_max_mm":error,"frame_max_abs_error":frame_error}
+              "coordinate_roundtrip_max_mm":error,"frame_max_abs_error":frame_error,
+              "frame_source":case.frame_source}
         self.save()
+        if frame_error>1e-4:
+            raise AssertionError("真实扫描推理坐标与缓存坐标不一致")
         output=self.output/"smoke_prediction.ply"
         runner=CrownInference(checkpoint,device="cuda")
         try:
@@ -159,7 +170,20 @@ class InferRegression(ModelRegression):
             self.report["reference_diagnostics"]=results
             self.save()
             stage="autonomous_infer"
-            self.report["autonomous"]=self.check_autonomous(row,root/"smoke_checkpoints"/"last.pt")
+            # 阶段4权重不改动；仅另存本地推理冒烟副本，应用本轮容量门禁。
+            saved=torch.load(root/"smoke_checkpoints"/"last.pt",map_location="cpu",weights_only=True)
+            changes={}
+            for key in ("max_coarse_cells","max_output_cells"):
+                old=saved["model_config"][key]
+                new=getattr(config,key)
+                saved["model_config"][key]=new
+                changes[key]={"old":old,"new":new}
+            checkpoint=self.output/"smoke_inference_limits.pt"
+            torch.save(saved,checkpoint)
+            del saved
+            self.report["smoke_checkpoint_limit_override"]=changes
+            self.save()
+            self.report["autonomous"]=self.check_autonomous(row,checkpoint)
             self.report["checks"].append({"name":"autonomous_inference_safety","passed":True})
             self.report["checks"].append({"name":"all_cached_cell_capacity","passed":capacity_ok})
             self.report["reference_topology_pass_count"]=sum(x["strict_topology_pass"] for x in results)
