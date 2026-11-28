@@ -56,6 +56,14 @@ jobs:
             fi
           fi
           echo "persist_only=$persist_only" >> "$GITHUB_OUTPUT"
+          diagnostic_only=false
+          if git log -1 --format=%B | grep -Fxq '[diagnose-data]'; then
+            changed="$(git diff --name-only HEAD^ HEAD)"
+            if [[ -n "$changed" ]] && ! grep -Ev '^(tests/diagnose_remaining\.py|\.github/workflows/wsl2_real_regression\.yml|README\.md)$' <<<"$changed"; then
+              diagnostic_only=true
+            fi
+          fi
+          echo "diagnostic_only=$diagnostic_only" >> "$GITHUB_OUTPUT"
           if [[ ! -x "$python" || ! -e "$db" ]]; then
             echo "::error::Existing project Python or local LMDB is not accessible to the runner."
             exit 1
@@ -110,13 +118,13 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Build and persist project CUDA wheels (serial compilation)
         id: native
-        if: steps.setup.outputs.persist_only != 'true'
+        if: steps.setup.outputs.persist_only != 'true' && steps.setup.outputs.diagnostic_only != 'true'
         shell: bash
         run: |
           bash -n .github/scripts/build_cuda_wheels.sh
           bash .github/scripts/build_cuda_wheels.sh
       - name: Upload compiled wheels
-        if: always() && steps.setup.outcome == 'success' && steps.setup.outputs.persist_only != 'true'
+        if: always() && steps.setup.outcome == 'success' && steps.setup.outputs.persist_only != 'true' && steps.setup.outputs.diagnostic_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: toothforge-cuda-wheels-cp312-torch271-cu128-sm89
@@ -125,7 +133,7 @@ jobs:
           compression-level: 0
           retention-days: 90
       - name: Stage 1 synthetic data tests
-        if: always() && steps.setup.outcome == 'success' && steps.setup.outputs.persist_only != 'true' && !cancelled()
+        if: always() && steps.setup.outcome == 'success' && steps.setup.outputs.persist_only != 'true' && steps.setup.outputs.diagnostic_only != 'true' && !cancelled()
         shell: bash
         run: |
           set -euo pipefail
@@ -140,7 +148,7 @@ jobs:
           echo "Unit test exit: $status"
           exit "$status"
       - name: Stage 1 real LMDB and FDG geometry acceptance
-        if: always() && steps.setup.outcome == 'success' && steps.setup.outputs.persist_only != 'true' && steps.native.outcome == 'success' && !cancelled()
+        if: always() && steps.setup.outcome == 'success' && steps.setup.outputs.persist_only != 'true' && steps.setup.outputs.diagnostic_only != 'true' && steps.native.outcome == 'success' && !cancelled()
         shell: bash
         run: |
           set -euo pipefail
@@ -167,7 +175,14 @@ jobs:
           echo "Real regression exit: $status"
           exit "$status"
       - name: Publish local result paths
-        if: always() && steps.setup.outcome == 'success' && steps.setup.outputs.persist_only != 'true' && !cancelled()
+        if: always() && steps.setup.outcome == 'success' && steps.setup.outputs.persist_only != 'true' && steps.setup.outputs.diagnostic_only != 'true' && !cancelled()
         shell: bash
         run: |
           "$TF_PYTHON" -c 'import sys; from pathlib import Path; sys.path.insert(0,"scripts"); from wsl2_data import ResultStore; ResultStore(Path(sys.argv[1])).publish()' "$TF_PROJECT"
+      - name: Diagnose remaining failed source cases only
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.diagnostic_only == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -m tests.diagnose_remaining >"$TF_RESULTS/diagnostic.log" 2>&1
+          cat "$TF_RESULTS/diagnostic_aggregate.json"
