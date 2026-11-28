@@ -74,7 +74,8 @@ def get_margin_meshes(
     cache: dict,
     batch: dict,
     converter: CrownFDG,
-) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    criterion: CrownFDGLoss | None = None,
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """在真实 FDG 拓扑上计算用于辅助训练的开放冠 Mesh。
 
     Args:
@@ -92,6 +93,7 @@ def get_margin_meshes(
     if not torch.cuda.is_available():
         raise RuntimeError("margin_every>0 需要可用的 O-Voxel CUDA，CPU 请设置 margin_every=0")
     result = []
+    criterion = criterion or CrownFDGLoss()
     for index, gt_coords_cpu in enumerate(batch["fdg_coords"]):
         coords = gt_coords_cpu.to(cache["volume"].device, non_blocking=True)
         view = {
@@ -113,8 +115,19 @@ def get_margin_meshes(
             "scale_mm": batch["fdg_scale_mm"][index].item(),
             "resolution": model.config.resolution,
         }
+        # 同一真实 FDG 体素与相交标志产生固定索引；仅参考网格选择监督边，
+        # 真实偏移绝不进入预测头。原生网格拓扑质量仍在推理门禁检查。
+        with torch.no_grad():
+            reference, reference_faces = converter.get_mesh(
+                record, dual_offsets=batch["fdg_offsets"][index],
+            )
+            boundary = criterion.get_reference_margin_edges(
+                reference, reference_faces, batch["margin_line"][index],
+            )
         verts, faces = converter.get_mesh(record, dual_offsets=offsets)
-        result.append((verts, faces))
+        if len(verts) != len(reference):
+            raise ValueError("真实与预测 FDG 顶点索引数量不一致")
+        result.append((verts, faces, boundary))
     return result
 
 
@@ -358,7 +371,7 @@ class FDGTrainer:
                                 margin_meshes = None
                                 if config.margin_every and step % config.margin_every == 0:
                                     margin_meshes = get_margin_meshes(
-                                        model, prediction, batch, converter,
+                                        model, prediction, batch, converter, criterion,
                                     )
                                 terms = criterion(
                                     prediction, batch,

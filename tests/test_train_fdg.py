@@ -80,7 +80,7 @@ def test_fdg_trainer_one_cpu_epoch_without_cuda_or_render(monkeypatch, tmp_path)
     out = runner.train(
         tmp_path / "fake.db", config=config,
         model_config=LightFDGConfig(
-            resolution=8, coarse_resolution=4,
+            resolution=16, coarse_resolution=4,
             hidden_dim=16, base_channels=8,
         ), model=ToyNet(),
     )

@@ -80,8 +80,14 @@ class CrownFDG:
         self.config = config or FDGConfig()
 
     @staticmethod
-    def get_boundary_edges(faces: Tensor, num_vertices: int) -> Tensor:
-        """保留拓扑边的两个端点；训练距离以连续线段而非离散顶点计算。"""
+    def get_boundary_edges(
+        faces: Tensor, num_vertices: int, *, allow_nonmanifold: bool = False,
+    ) -> Tensor:
+        """提取只属于一个面的边；默认严格拒绝非流形。
+
+        allow_nonmanifold 仅供真实 FDG 监督拓扑的颈缘候选筛选，
+        不代表可交付网格，也不能用来跳过推理质量门禁。
+        """
         if faces.ndim != 2 or faces.shape[1] != 3 or faces.numel() == 0:
             raise ValueError("faces 必须是非空 [F,3]")
         if num_vertices < 3 or (faces < 0).any() or (faces >= num_vertices).any():
@@ -92,7 +98,7 @@ class CrownFDG:
             dim=0,
         ), dim=-1).values
         unique, counts = torch.unique(edges, dim=0, return_counts=True)
-        if (counts > 2).any():
+        if not allow_nonmanifold and (counts > 2).any():
             raise ValueError("Mesh 含非流形边，不能可靠识别颈缘线")
         return unique[counts == 1]
 

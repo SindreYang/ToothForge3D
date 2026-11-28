@@ -47,19 +47,21 @@ class LossRegression(ModelRegression):
         batch=self.get_batch(sample)
         with torch.autocast("cuda",dtype=torch.bfloat16,enabled=bf16):
             prediction=model(batch,batch["fine_coords"])
-        meshes=get_margin_meshes(model,prediction,batch,converter) if mesh else None
+        meshes=get_margin_meshes(model,prediction,batch,converter,criterion) if mesh else None
         terms=criterion(prediction,batch,margin_meshes=meshes)
         expected={"loss","coarse","fine","offset","intersection","size_prior"}
         if mesh:
-            expected.update({"margin","size","margin_mm","size_mae_mm"})
+            expected.update({"margin","size","margin_mm","size_mae_mm",
+                             "pred_to_margin_loss","margin_to_pred_loss",
+                             "pred_to_margin_max_mm","margin_to_pred_max_mm"})
         if not expected <= terms.keys() or not all(torch.isfinite(v).all() for v in terms.values()):
             raise AssertionError("缺少损失或存在非有限值")
         geometry_grad={}
         if mesh:
-            for name in ("margin","size"):
+            for name in ("margin","size","pred_to_margin_loss","margin_to_pred_loss"):
                 grad=torch.autograd.grad(terms[name],model.local_head[-1].weight,retain_graph=True)[0]
                 norm=float(grad.float().norm())
-                if not torch.isfinite(grad).all() or norm<=0:
+                if not torch.isfinite(grad).all() or (float(terms[name].detach())>1e-8 and norm<=0):
                     raise AssertionError(f"{name} 未向几何头传播有效梯度")
                 geometry_grad[name]=norm
         terms["loss"].backward()
@@ -84,6 +86,7 @@ class LossRegression(ModelRegression):
                 "gradient_norms":grad_norms,"mesh_gradient_norms":geometry_grad,
                 "fdg_cells":len(sample["fdg_coords"]),
                 "mesh_vertices":len(meshes[0][0]) if meshes else 0,
+                "reference_margin_edges":len(meshes[0][2]) if meshes else 0,
                 "seconds":round(time.perf_counter()-start,4),
                 "peak_allocated_mib":round(torch.cuda.max_memory_allocated()/2**20,2),
                 "peak_reserved_mib":round(torch.cuda.max_memory_reserved()/2**20,2)}

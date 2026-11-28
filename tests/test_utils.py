@@ -649,3 +649,29 @@ def test_chunked_segment_distance_matches_dense_values_and_gradients():
     for x,y in zip(gd,gc):
         assert torch.isfinite(y).all()
         assert torch.allclose(x,y,atol=1e-5,rtol=1e-5)
+
+
+def test_reference_margin_edges_ignore_extra_openings_and_both_directions():
+    """额外非流形开口不得成为颈缘，严格推理仍拒绝，两个方向分别有梯度。"""
+    vertices, faces, line = open_tetra()
+    extra = np.array([[10.,10.,0.],[12.,10.,0.],[11.,11.,0.],
+                      [11.,9.,0.],[11.,10.,2.]],np.float32)
+    v = torch.tensor(np.concatenate((vertices,extra)))
+    f = torch.tensor(np.concatenate((faces, [[4,5,6],[5,4,7],[4,5,8]])))
+    margin = torch.tensor(line)
+    loss = CrownFDGLoss()
+    with pytest.raises(ValueError, match="非流形"):
+        loss.get_margin_loss(v,f,margin)
+    edges = loss.get_reference_margin_edges(v,f,margin)
+    assert len(edges)==3 and int(edges.max())==2
+    shifted = v.clone()
+    shifted[:3,2] += .4
+    shifted.requires_grad_()
+    terms = loss.get_margin_loss(shifted,f,margin,reference_edges=edges)
+    for name in ("pred_to_margin_loss","margin_to_pred_loss"):
+        assert terms[name]>0
+        g=torch.autograd.grad(terms[name],shifted,retain_graph=True)[0]
+        assert torch.isfinite(g).all() and g[:3].abs().sum()>0
+        assert torch.equal(g[4:],torch.zeros_like(g[4:]))
+    with pytest.raises(ValueError, match="颈缘"):
+        loss.get_reference_margin_edges(v,f,margin + torch.tensor([0.,0.,5.]))

@@ -123,8 +123,50 @@ class CrownFDGLoss(nn.Module):
         t = (relative * delta).sum(-1) / delta.square().sum(-1).clamp_min(1e-12)
         return torch.linalg.vector_norm(relative - t.clamp(0, 1)[:, None] * delta, dim=-1)
 
+    @torch.no_grad()
+    def get_reference_margin_edges(
+        self, vertices: Tensor, faces: Tensor, margin_line: Tensor,
+        *, max_distance_mm: float = 0.5,
+    ) -> Tensor:
+        """只在真实 FDG 解码网格上选择颈缘监督边，并验证双向覆盖。
+
+        原生 FDG 可能含额外开口或非流形边。训练使用接近真实颈缘线
+        的参考拓扑，不把内部伪开口误当作颈缘。禁止由预测位置选边。
+        严格推理边界检查不使用此方法。
+        """
+        from .utils import CrownFDG
+
+        vertices = vertices.float()
+        line = torch.as_tensor(margin_line, device=vertices.device, dtype=torch.float32)
+        if not torch.isfinite(vertices).all() or not torch.isfinite(line).all():
+            raise ValueError("参考颈缘几何非有限")
+        if line.ndim != 2 or line.shape[1] != 3 or len(line) < 3:
+            raise ValueError("颈缘线必须是 [M,3]")
+        if max_distance_mm <= 0:
+            raise ValueError("颈缘覆盖容差必须为正")
+        edges = CrownFDG.get_boundary_edges(faces, len(vertices), allow_nonmanifold=True)
+        if not len(edges):
+            raise ValueError("真实 FDG 参考没有开放边")
+        segments = torch.stack((line, line.roll(-1, 0)), dim=1)
+        endpoints = vertices[edges]
+        # 端点及中点均须接近真实颈缘，防止远端伪开口被纳入。
+        witnesses = torch.cat((endpoints, endpoints.mean(dim=1, keepdim=True)), dim=1)
+        distances = self._point_to_segments(witnesses.reshape(-1, 3), segments).reshape(-1, 3)
+        selected = edges[(distances <= max_distance_mm).all(dim=1)]
+        if not len(selected):
+            raise ValueError("真实 FDG 没有满足颈缘距离的监督边")
+        fractions = torch.arange(self.config.margin_samples_per_segment, device=line.device,
+                                 dtype=torch.float32) / self.config.margin_samples_per_segment
+        sampled = (line[:, None] * (1 - fractions[None, :, None])
+                   + line.roll(-1, 0)[:, None] * fractions[None, :, None]).reshape(-1, 3)
+        coverage = self._point_to_segments(sampled, vertices[selected])
+        if bool((coverage > max_distance_mm).any()):
+            raise ValueError("真实 FDG 颈缘监督边覆盖不足")
+        return selected
+
     def get_margin_loss(
         self, vertices: Tensor, faces: Tensor, margin_line: Tensor,
+        *, reference_edges: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """计算预测开放边界与目标颈缘线的双向软距离。
 
@@ -151,7 +193,20 @@ class CrownFDGLoss(nn.Module):
             raise ValueError("margin_line 应为 [M,3]")
         if not torch.isfinite(vertices).all() or not torch.isfinite(line).all():
             raise ValueError("颈缘线或预测 Mesh 包含 NaN/Inf")
-        edges = CrownFDG.get_boundary_edges(faces, len(vertices))
+        if reference_edges is None:
+            edges = CrownFDG.get_boundary_edges(faces, len(vertices))
+        else:
+            # 固定 GT 颈缘边索引，确认它们仍属于当前预测网格开边。
+            edges = reference_edges.to(device=vertices.device, dtype=torch.long)
+            actual = CrownFDG.get_boundary_edges(faces, len(vertices), allow_nonmanifold=True)
+            if (edges.ndim != 2 or edges.shape[1] != 2 or not len(edges)
+                    or (edges < 0).any() or (edges >= len(vertices)).any()):
+                raise ValueError("参考颈缘边索引非法")
+            n = len(vertices)
+            key = edges[:, 0] * n + edges[:, 1]
+            actual_key = actual[:, 0] * n + actual[:, 1]
+            if not torch.isin(key, actual_key).all():
+                raise ValueError("参考和预测 FDG 颈缘拓扑不一致")
         if not len(edges):
             raise ValueError("预测 Mesh 无开放边界；不能错误地将其视为已贴合颈缘线")
         boundary = torch.unique(edges.reshape(-1))
@@ -170,12 +225,14 @@ class CrownFDGLoss(nn.Module):
         tolerance = self.config.margin_tolerance_mm
         err_a = F.relu(pred_to_line - tolerance)
         err_b = F.relu(line_to_pred - tolerance)
-        loss = 0.5 * (
-            F.smooth_l1_loss(err_a, torch.zeros_like(err_a), beta=0.1)
-            + F.smooth_l1_loss(err_b, torch.zeros_like(err_b), beta=0.1)
-        )
+        loss_a = F.smooth_l1_loss(err_a, torch.zeros_like(err_a), beta=0.1)
+        loss_b = F.smooth_l1_loss(err_b, torch.zeros_like(err_b), beta=0.1)
         return {
-            "loss": loss,
+            "loss": 0.5 * (loss_a + loss_b),
+            "pred_to_margin_loss": loss_a,
+            "margin_to_pred_loss": loss_b,
+            "pred_to_margin_max_mm": pred_to_line.detach().max(),
+            "margin_to_pred_max_mm": line_to_pred.detach().max(),
             "mean_distance_mm": 0.5 * (pred_to_line.detach().mean() + line_to_pred.detach().mean()),
             "max_distance_mm": torch.maximum(pred_to_line.detach().max(), line_to_pred.detach().max()),
             "boundary_vertices": torch.as_tensor(len(boundary), device=vertices.device),
@@ -186,7 +243,7 @@ class CrownFDGLoss(nn.Module):
         prediction: dict[str, Tensor],
         batch: dict[str, Tensor],
         *,
-        margin_meshes: list[tuple[Tensor, Tensor]] | None = None,
+        margin_meshes: list[tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]] | None = None,
     ) -> dict[str, Tensor]:
         """合并训练步骤的全部可用监督，不计算视图 Loss。
 
@@ -295,11 +352,15 @@ class CrownFDGLoss(nn.Module):
                 raise ValueError("Mesh 尺寸监督需要 [B,3] 的真实目标 MD/BL/H")
             margins = [
                 self.get_margin_loss(
-                    verts, faces, batch["margin_line"][i],
-                ) for i, (verts, faces) in enumerate(margin_meshes)
+                    mesh[0], mesh[1], batch["margin_line"][i],
+                    reference_edges=mesh[2] if len(mesh) == 3 else None,
+                ) for i, mesh in enumerate(margin_meshes)
             ]
             margin = torch.stack([item["loss"] for item in margins]).mean()
             terms["margin"] = margin
+            for key in ("pred_to_margin_loss", "margin_to_pred_loss",
+                        "pred_to_margin_max_mm", "margin_to_pred_max_mm"):
+                terms[key] = torch.stack([item[key] for item in margins]).mean()
             terms["margin_mm"] = torch.stack([
                 item["mean_distance_mm"] for item in margins
             ]).mean()
@@ -307,7 +368,8 @@ class CrownFDGLoss(nn.Module):
             # 这里将实际预测冠尺寸直接约束到目标 MD/BL/H，不使用
             # 单纯从 FDI 或形状平均中估计尺寸，避免网络忽略大小条件。
             predicted_sizes = []
-            for verts, _ in margin_meshes:
+            for mesh in margin_meshes:
+                verts = mesh[0]
                 if verts.ndim != 2 or verts.shape[1] != 3 or not len(verts):
                     raise ValueError("FDG 解码 Mesh 不能为空，尺寸监督需要 [V,3] 顶点")
                 verts = verts.float()
