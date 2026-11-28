@@ -239,8 +239,13 @@ class DentalCase:
         self.context_vertex_ids = (np.flatnonzero(allowed) if self.labels_known
                                    else np.arange(len(self.vertices)))
         valid_labels = labels[self.context_vertex_ids].copy()
-        self.context_labels = (np.asarray(convert_fdi2idx(valid_labels), dtype=np.int64)
-                               if self.labels_known else np.full(len(valid_labels), 17, dtype=np.int64))
+        if not len(valid_labels):
+            # 仅预备牙的合法输入不包含邻牙；不能对空数组调用 FDI 编码。
+            self.context_labels = np.empty((0,), dtype=np.int64)
+        elif self.labels_known:
+            self.context_labels = np.asarray(convert_fdi2idx(valid_labels), dtype=np.int64)
+        else:
+            self.context_labels = np.full(len(valid_labels), 17, dtype=np.int64)
         if not np.isin(self.context_labels, range(18)).all():
             raise ValueError("同颌牙/背景/未知标签转换到 0~17 失败")
 
