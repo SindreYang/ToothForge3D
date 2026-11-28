@@ -18,7 +18,7 @@ jobs:
     # Only this trusted internal branch (never fork PRs).
     if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/scan-only-fdg-pipeline') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 180
+    timeout-minutes: 1440
     env:
       PYTHONUTF8: "1"
       PYTHONUNBUFFERED: "1"
@@ -87,6 +87,14 @@ jobs:
             model_only=true
             infer_only=true
           fi
+          formal_only=false
+          if git log -1 --format=%B | grep -Fxq '[formal-train]'; then
+            model_only=true
+            formal_only=true
+            persist_only=false
+            diagnostic_only=false
+          fi
+          echo "formal_only=$formal_only" >> "$GITHUB_OUTPUT"
           echo "infer_only=$infer_only" >> "$GITHUB_OUTPUT"
           echo "model_only=$model_only" >> "$GITHUB_OUTPUT"
           echo "loss_only=$loss_only" >> "$GITHUB_OUTPUT"
@@ -214,7 +222,7 @@ jobs:
           "$TF_PYTHON" -m tests.diagnose_remaining >"$TF_RESULTS/diagnostic.log" 2>&1
           cat "$TF_RESULTS/diagnostic_aggregate.json"
       - name: Stage 2 model acceptance using checked local data
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true' && steps.setup.outputs.formal_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -300,3 +308,85 @@ jobs:
             echo "::error::Inference regression failed before report; inspect local infer.log."
           fi
           exit "$status"
+      - name: Formal FDG training (batch 1, cached data, bounded GPU)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.formal_only == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/prepare_ptv3_wheels.sh
+          "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
+          # 只使用已验收的本地数据；不运行数据预处理，不上传病例和权重。
+          export TF_CHECKPOINT_DIR="$TF_PROJECT/outputs/training/fdg-b1-$GITHUB_RUN_ID"
+          mkdir -p "$TF_CHECKPOINT_DIR"
+          "$TF_PYTHON" - <<'PY' 2>"$TF_RESULTS/formal_train.log"
+          import json
+          import logging
+          import os
+          import sys
+          from pathlib import Path
+
+          import torch
+          from src.train import FDGTrainer, FDGTrainingConfig
+          from tests.run_model_regression import ModelRegression
+
+          project = Path(os.environ["TF_PROJECT"])
+          results = Path(os.environ["TF_RESULTS"])
+          output = Path(os.environ["TF_CHECKPOINT_DIR"])
+          root = project / "outputs" / "regression"
+          report_path = results / "formal_train_aggregate.json"
+          report = {"status": "checking", "formal_training": False,
+                    "batch_size": 1, "epochs": 100, "preprocessed_again": False}
+          def save_report():
+              report_path.write_text(json.dumps(report, ensure_ascii=False,
+                                    indent=2, allow_nan=False), encoding="utf-8")
+
+          # 每轮仅在 Actions 显示训练指标；详细日志和数据留在主机。
+          logging.basicConfig(level=logging.INFO)
+          logger = logging.getLogger("ToothForge3D.train")
+          handler = logging.StreamHandler(sys.stdout)
+          handler.setLevel(logging.INFO)
+          handler.addFilter(lambda record: record.levelno == logging.INFO)
+          logger.addHandler(handler)
+          save_report()
+          try:
+              infer_gate = json.loads((root / "runs" / "46174550986-1" /
+                                       "infer_aggregate.json").read_text(encoding="utf-8"))
+              if not (infer_gate.get("passed") is True and
+                      infer_gate.get("train_gate_passed") is True and
+                      infer_gate.get("data_passed") is True):
+                  raise ValueError("阶段4/5尚未通过，拒绝正式训练")
+              gate = ModelRegression(project, Path(os.environ["TF_DB"]), results)
+              gate.check_data()
+              free, total = torch.cuda.mem_get_info()
+              budget = min(6 * 2**30, int(.70 * free))
+              if budget < 2**30:
+                  raise RuntimeError("本机可用显存不足")
+              torch.cuda.set_per_process_memory_fraction(budget / total, device=0)
+              torch.backends.cudnn.benchmark = False
+              config = FDGTrainingConfig(
+                  epochs=100, batch_size=1, jaw_points=1024, query_count=512,
+                  num_workers=0, device="cuda", use_bf16=True, margin_every=16,
+                  generation_val_cases=4, checkpoint_dir=str(output),
+                  resume=(output / "last.pt").is_file(),
+              )
+              torch.cuda.reset_peak_memory_stats()
+              report.update(status="running", formal_training=True,
+                            allocator_budget_mib=budget / 2**20,
+                            gpu=torch.cuda.get_device_name(0),
+                            accepted_cases=128, available_records=315,
+                            jaw_points=config.jaw_points, query_count=config.query_count,
+                            resume=config.resume)
+              save_report()
+              print(json.dumps(report, ensure_ascii=False), flush=True)
+              metrics = FDGTrainer(config=config).run(gate.database)
+              report.update(status="done", metrics=metrics)
+          except BaseException as exc:
+              report.update(status="error", error_type=type(exc).__name__)
+              raise
+          finally:
+              if torch.cuda.is_available():
+                  report.update(peak_allocated_mib=round(torch.cuda.max_memory_allocated()/2**20, 2),
+                                peak_reserved_mib=round(torch.cuda.max_memory_reserved()/2**20, 2))
+              save_report()
+              print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), flush=True)
+          PY
