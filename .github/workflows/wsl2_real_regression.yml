@@ -1,4 +1,4 @@
-name: WSL2 stage 1 data regression
+name: WSL2 staged regression
 
 on:
   pull_request:
@@ -64,12 +64,13 @@ jobs:
             fi
           fi
           echo "diagnostic_only=$diagnostic_only" >> "$GITHUB_OUTPUT"
+          # 明确阶段选择优先于变更文件列表。模型入口会独立验证原始数据内容键、
+          # 已验收数据库与训练契约；不能跳过验收直接启动训练。
           model_only=false
           if git log -1 --format=%B | grep -Fxq '[stage2-model]'; then
-            changed="$(git diff --name-only HEAD^ HEAD)"
-            if [[ -n "$changed" ]] && ! grep -Ev '^(tests/run_model_regression\.py|tests/run_wsl2_regression\.py|src/model\.py|\.github/workflows/wsl2_real_regression\.yml|README\.md|\.gitignore|datasets/first_record\.json|wheels/[^/]+/[^/]+)$' <<<"$changed"; then
-              model_only=true
-            fi
+            model_only=true
+            persist_only=false
+            diagnostic_only=false
           fi
           echo "model_only=$model_only" >> "$GITHUB_OUTPUT"
           if [[ ! -x "$python" || ! -e "$db" ]]; then
@@ -200,6 +201,10 @@ jobs:
         run: |
           set -euo pipefail
           set +e
+          "$TF_PYTHON" -m pytest -q --tb=short tests/test_fdg_model.py tests/test_mcdg.py >"$TF_RESULTS/model_unit.log" 2>&1
+          unit_status=$?
+          tail -n 35 "$TF_RESULTS/model_unit.log"
+          if [[ "$unit_status" != 0 ]]; then exit "$unit_status"; fi
           "$TF_PYTHON" -m tests.run_model_regression >"$TF_RESULTS/model.log" 2>&1
           status=$?
           set -e
