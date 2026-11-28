@@ -77,8 +77,14 @@ jobs:
             model_only=true
             loss_only=true
           fi
+          train_only=false
+          if git log -1 --format=%B | grep -Fxq '[stage4-train]'; then
+            model_only=true
+            train_only=true
+          fi
           echo "model_only=$model_only" >> "$GITHUB_OUTPUT"
           echo "loss_only=$loss_only" >> "$GITHUB_OUTPUT"
+          echo "train_only=$train_only" >> "$GITHUB_OUTPUT"
           if [[ ! -x "$python" || ! -e "$db" ]]; then
             echo "::error::Existing project Python or local LMDB is not accessible to the runner."
             exit 1
@@ -202,7 +208,7 @@ jobs:
           "$TF_PYTHON" -m tests.diagnose_remaining >"$TF_RESULTS/diagnostic.log" 2>&1
           cat "$TF_RESULTS/diagnostic_aggregate.json"
       - name: Stage 2 model acceptance using checked local data
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -245,5 +251,25 @@ jobs:
             cat "$TF_RESULTS/loss_aggregate.json"
           else
             echo "::error::Loss regression failed before report; inspect local loss.log."
+          fi
+          exit "$status"
+      - name: Stage 4 bounded real training and checkpoint round trip
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.train_only == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/prepare_ptv3_wheels.sh
+          set +e
+          "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_infer.py >"$TF_RESULTS/train_unit.log" 2>&1
+          unit_status=$?
+          tail -n 50 "$TF_RESULTS/train_unit.log"
+          if [[ "$unit_status" != 0 ]]; then exit "$unit_status"; fi
+          "$TF_PYTHON" -m tests.run_train_regression >"$TF_RESULTS/train.log" 2>&1
+          status=$?
+          set -e
+          if [[ -f "$TF_RESULTS/train_aggregate.json" ]]; then
+            cat "$TF_RESULTS/train_aggregate.json"
+          else
+            echo "::error::Training smoke failed before report; inspect local train.log."
           fi
           exit "$status"

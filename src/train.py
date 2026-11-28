@@ -144,7 +144,6 @@ class FDGTrainer:
         )
         if device.type == "cuda":
             torch.set_float32_matmul_precision("high")
-            torch.backends.cudnn.benchmark = True
         if config.margin_every and device.type != "cuda":
             raise ValueError("没有 CUDA 时请设置 FDGTrainingConfig(margin_every=0)")
 
@@ -227,9 +226,13 @@ class FDGTrainer:
                 "val_generation_fdg_iou": iou_sum / max(total, 1),
                 "val_generation_margin_max_mm": margin_sum / decoded if decoded else None}
 
-    def run(self, train_db: str | Path, *, val_db: str | Path | None = None) -> dict:
-        """运行训练并返回监督验证及自主生成指标。"""
+    def run(self, train_db: str | Path, *, val_db: str | Path | None = None,
+            stop_after_epoch: int | None = None) -> dict:
+        """运行训练；可在指定 Epoch 保存后退出，恢复时保持原总轮数及学习率计划。"""
         config, model_config, loss_config = self.config, self.model_config, self.loss_config
+        end_epoch = config.epochs if stop_after_epoch is None else int(stop_after_epoch)
+        if not 1 <= end_epoch <= config.epochs:
+            raise ValueError("stop_after_epoch 必须在总训练轮数内")
         device, model = self.device, self.model
         if val_db is not None and Path(train_db).resolve() == Path(val_db).resolve():
             raise ValueError("显式 val_db 必须与 train_db 不同")
@@ -304,6 +307,8 @@ class FDGTrainer:
                 best = float(extra.get("best_val", best))
                 if "scheduler" in extra:
                     scheduler.load_state_dict(extra["scheduler"])
+            if start_epoch >= end_epoch:
+                raise ValueError("目标训练轮数必须大于已完成轮数")
             bf16 = (
                 config.use_bf16 and device.type == "cuda"
                 and torch.cuda.is_bf16_supported()
@@ -326,7 +331,7 @@ class FDGTrainer:
                 profile.__enter__()
             metrics = {}
             try:
-                for epoch in range(start_epoch, config.epochs):
+                for epoch in range(start_epoch, end_epoch):
                     for training, data_loader in (
                         (True, train_loader), (False, val_loader)
                     ):
