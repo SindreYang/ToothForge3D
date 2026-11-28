@@ -201,6 +201,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
+          bash .github/scripts/prepare_ptv3_wheels.sh || exit $?
           "$TF_PYTHON" -m pytest -q --tb=short tests/test_fdg_model.py tests/test_mcdg.py >"$TF_RESULTS/model_unit.log" 2>&1
           unit_status=$?
           tail -n 35 "$TF_RESULTS/model_unit.log"

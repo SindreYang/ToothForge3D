@@ -241,6 +241,8 @@ class ModelRegression:
         except Exception as exc:
             traceback.print_exc()
             self.report["fatal"]={"stage":stage,"error_type":type(exc).__name__}
+            if isinstance(exc, ModuleNotFoundError):
+                self.report["fatal"]["missing_module"] = exc.name
         finally:
             if dataset is not None:
                 dataset.close()
