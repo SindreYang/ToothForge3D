@@ -1,4 +1,4 @@
-"""第19轮：原始多病例权重初始化对照，10训练病例及3个保留病例。
+"""第20轮：原始多病例权重初始化，100训练病例及原3个保留病例。
 
 沿用现有 WSL2 回归入口、缓存及 SindrePy checkpoint；仅研究，不做网格修复。
 """
@@ -96,13 +96,13 @@ class MultiCaseExperiment:
         self.project,self.source,self.output = project,source,output
         self.output.mkdir(parents=True,exist_ok=True)
         self.report = {
-            "stage":"multi_case_fit","experiment":"wide_joint_10_cases_base_init",
+            "stage":"multi_case_fit","experiment":"wide_joint_100_cases_base_init",
             "research_only":True,"complete":False,"seed":1024,
             "initial_checkpoint":"outputs/training/fdg-b1-46175537376/last.pt",
             "source_epoch":100,"initialization":"original_multicase_base_zero_residual_outputs",
-            "comparison_run":"46267803463-1","query_seed":155024,
+            "comparison_run":"46272975062-1","query_seed":155024,
             "manifest":"outputs/regression/runs/46266675204-1/multi_case_manifest.json",
-            "initial_step":0,"steps":12000,"batch_size":1,"query_count":32768,
+            "initial_step":0,"steps":36000,"batch_size":1,"query_count":32768,
             "jaw_points":4096,"head_lr":3e-4,"backbone_lr":3e-5,"precision":"float32",
             "augment":False,"coarse_threshold":.5,"fine_threshold":.5,
             "offset_weight":1.,"normal_weight":.1,"size_prior_weight":.4,
@@ -241,7 +241,7 @@ class MultiCaseExperiment:
         self.lookup[self.ids(self.gt)] = torch.arange(len(self.gt),device="cuda")
         if "geometry" in case:
             (self.geom_faces,self.geom_normals,self.geom_edges,self.geom_edge_vectors,
-             self.negative_pool) = case["geometry"]
+             self.negative_pool) = (v.cuda() for v in case["geometry"])
 
     def prepare_case(self,case):
         self.activate(case)
@@ -256,8 +256,8 @@ class MultiCaseExperiment:
         negatives = coords[self.lookup[self.ids(coords)]<0]
         if not len(negatives):
             raise ValueError("empty local background")
-        case["geometry"] = (self.geom_faces,self.geom_normals,self.geom_edges,
-                            self.geom_edge_vectors,negatives)
+        case["geometry"] = tuple(v.cpu() for v in (self.geom_faces,self.geom_normals,self.geom_edges,
+                            self.geom_edge_vectors,negatives))
 
     def query(self,model,cache,generator):
         # 全真实活跃体素 + 当前模型的局部难负例及全局随机背景；训练专用。
@@ -385,8 +385,25 @@ class MultiCaseExperiment:
             unique = sorted(set(groups))
             order = torch.randperm(len(unique),generator=torch.Generator().manual_seed(1024)).tolist()
             val = {unique[i] for i in order[:max(1,min(len(unique)-1,round(len(unique)*.1)))]}
+            # 保留第19轮的病例及验证组，按固定种子扩展训练组。
+            selected_groups = {entry["source_group"] for entries in manifest.values() if isinstance(entries,list) for entry in entries if isinstance(entry,dict) and "source_group" in entry}
+            candidates = sorted(originals)
+            rng_select = np.random.default_rng(self.report["seed"])
+            for idx in rng_select.permutation(candidates):
+                if len(manifest["train"]) >= 100:
+                    break
+                idx = int(idx)
+                group = groups[idx]
+                if group in val or group in selected_groups:
+                    continue
+                row = ds.reader[idx]
+                if int(row["variant_index"]) != 0:
+                    continue
+                manifest["train"].append({"record_index":idx,"source_group":group,"fdi":int(row["source_fdi"])})
+                selected_groups.add(group)
+            (self.output/"multi_case_manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
             seen = set()
-            for split,count in (("train",10),("holdout",3)):
+            for split,count in (("train",100),("holdout",3)):
                 if len(manifest[split])!=count:
                     raise ValueError("invalid manifest size")
                 for slot,entry in enumerate(manifest[split]):
@@ -473,7 +490,7 @@ class MultiCaseExperiment:
                                     "model_class":"WideFDGModel","feature_sampling":"trilinear",
                                     "offset_fourier":True,"offset_capacity":True,"class_capacity":True,
                                     "wide_hidden":256,"wide_layers":4,"class_hidden":256,"class_layers":4,
-                                    "experiment":"wide_joint_10_cases_base_init","research_only":True,
+                                    "experiment":"wide_joint_100_cases_base_init","research_only":True,
                                     "source_epoch":self.report["source_epoch"],
                                     "initial_checkpoint":self.report["initial_checkpoint"],
                                     "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
