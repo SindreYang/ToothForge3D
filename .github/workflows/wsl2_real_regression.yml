@@ -94,6 +94,12 @@ jobs:
             persist_only=false
             diagnostic_only=false
           fi
+          reconstruct_only=false
+          if git log -1 --format=%B | grep -Fxq '[train-reconstruction]'; then
+            model_only=true
+            reconstruct_only=true
+          fi
+          echo "reconstruct_only=$reconstruct_only" >> "$GITHUB_OUTPUT"
           echo "formal_only=$formal_only" >> "$GITHUB_OUTPUT"
           echo "infer_only=$infer_only" >> "$GITHUB_OUTPUT"
           echo "model_only=$model_only" >> "$GITHUB_OUTPUT"
@@ -222,7 +228,7 @@ jobs:
           "$TF_PYTHON" -m tests.diagnose_remaining >"$TF_RESULTS/diagnostic.log" 2>&1
           cat "$TF_RESULTS/diagnostic_aggregate.json"
       - name: Stage 2 model acceptance using checked local data
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true' && steps.setup.outputs.formal_only != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true' && steps.setup.outputs.formal_only != 'true' && steps.setup.outputs.reconstruct_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -389,4 +395,165 @@ jobs:
                                 peak_reserved_mib=round(torch.cuda.max_memory_reserved()/2**20, 2))
               save_report()
               print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), flush=True)
+          PY
+      - name: Training-set reconstruction and autonomous generation diagnosis
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.reconstruct_only == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/prepare_ptv3_wheels.sh
+          "$TF_PYTHON" - <<'PY'
+          import json
+          import math
+          import os
+          from pathlib import Path
+          import numpy as np
+          import torch
+          from sindre.ai.utils import set_global_seeds, load_checkpoint
+          from sindre.utils3d.sindremesh import SindreMesh
+          from src.datasets import FDGDataset
+          from src.model import LightFDGConfig, create_light_fdg_model
+          from src.utils import CrownFDG, FDGConfig
+          from tests.run_model_regression import ModelRegression
+
+          project = Path(os.environ["TF_PROJECT"])
+          out = Path(os.environ["TF_RESULTS"])
+          weights = project / "outputs/training/fdg-b1-46175537376"
+          report = {"stage": "train_reconstruction", "retrained": False,
+                    "selection": "8 original train records and 4 original validation records, evenly spaced in original record order",
+                    "results": [], "complete": False}
+          def save():
+              (out / "reconstruction_aggregate.json").write_text(
+                  json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+          save()
+          gate = ModelRegression(project, Path(os.environ["TF_DB"]), out)
+          originals = gate.check_data()
+          free, total = torch.cuda.mem_get_info()
+          budget = min(6 * 2**30, int(.70 * free))
+          if budget < 2**30:
+              raise RuntimeError("GPU budget too low")
+          torch.cuda.set_per_process_memory_fraction(budget / total, device=0)
+          torch.backends.cudnn.benchmark = False
+          torch.cuda.reset_peak_memory_stats()
+          report["allocator_budget_mib"] = budget / 2**20
+          dataset = None
+          keys = ("view_features", "jaw", "target_position", "margin_line",
+                  "jaw_points", "jaw_labels", "jaw_present", "view_mask",
+                  "view_scale_mm", "size", "size_known")
+          def sample_even(indices, n):
+              return [indices[int(i)] for i in np.linspace(0, len(indices)-1,
+                      min(n, len(indices)), dtype=int)]
+          def ids(coords, resolution):
+              coords = coords.long()
+              return coords[:,0]*resolution**2 + coords[:,1]*resolution + coords[:,2]
+          def mesh_metrics(converter, row, sample, record, offsets, logits, prefix):
+              result = {}
+              try:
+                  v, f = converter.get_mesh(record, dual_offsets=offsets, intersected_logits=logits)
+                  result.update(vertices=len(v), faces=len(f))
+                  if len(v) and len(f):
+                      SindreMesh([v.cpu().numpy(), f.cpu().numpy()]).save(str(out / (prefix+".ply")))
+                  result.update(converter.get_roundtrip_geometry(
+                      np.asarray(row["target_vertices"]), np.asarray(row["target_faces"]),
+                      sample["margin_line"].numpy(), v, f))
+              except (RuntimeError, ValueError) as exc:
+                  result.update(error_type=type(exc).__name__, error=str(exc))
+              return result
+          try:
+              for name in ("best", "last"):
+                  saved = torch.load(weights / (name+".pt"), map_location="cpu", weights_only=True)
+                  if saved.get("fdg_schema") != "toothforge3d_fdg_v3":
+                      raise ValueError("checkpoint schema mismatch")
+                  tc = saved["train_config"]
+                  mc = LightFDGConfig(**saved["model_config"])
+                  set_global_seeds(tc["seed"])
+                  dataset = FDGDataset(gate.database, resolution=mc.resolution,
+                      coarse_resolution=mc.coarse_resolution, padding_ratio=mc.padding_ratio,
+                      query_count=tc["query_count"], jaw_points=tc["jaw_points"],
+                      augment=False, seed=tc["seed"], size_dropout=tc["size_dropout"])
+                  groups = dataset.get_source_groups()
+                  unique = sorted(set(groups))
+                  order = torch.randperm(len(unique), generator=torch.Generator().manual_seed(tc["seed"])).tolist()
+                  count = max(1, min(len(unique)-1, round(len(unique)*tc["val_fraction"])))
+                  val_groups = {unique[i] for i in order[:count]}
+                  split = {"train": sample_even([i for i in originals if groups[i] not in val_groups], 8),
+                           "val": sample_even([i for i in originals if groups[i] in val_groups], 4)}
+                  if not split["train"] or not split["val"]:
+                      raise ValueError("empty training or validation sample")
+                  first = dataset[split["train"][0]]
+                  model = create_light_fdg_model(image_dim=first["view_features"].shape[-1],
+                      margin_points=first["margin_line"].shape[0], config=mc).cuda().eval()
+                  epoch, _, _ = load_checkpoint(str(weights/(name+".pt")), model,
+                                                strict=True, map_location="cpu")
+                  converter = CrownFDG(FDGConfig(resolution=mc.resolution, padding_ratio=mc.padding_ratio))
+                  del saved
+                  with torch.inference_mode():
+                      for partition, indices in split.items():
+                          for index in indices:
+                              row = dataset.reader[index]
+                              sample = dataset[index]
+                              cond = {k: sample[k][None].cuda() for k in keys}
+                              cond["size_known"].fill_(False)
+                              cond["size"].zero_()
+                              gt = sample["fdg_coords"].cuda()
+                              center, scale = converter.get_condition_frame(sample["margin_line"].numpy())
+                              record = {"coords":gt, "center_mm":center, "scale_mm":scale,
+                                  "resolution":mc.resolution, "intersected":sample["fdg_intersected"]}
+                              prefix = f"{name}_{partition}_{index}"
+                              item = {"checkpoint":name, "epoch":epoch, "split":partition,
+                                      "record_index":index, "gt_cells":len(gt)}
+                              # Store reference locally only; diagnosis meshes are not delivery outputs.
+                              SindreMesh([np.asarray(row["target_vertices"]), np.asarray(row["target_faces"])]).save(str(out/(prefix+"_reference.ply")))
+                              # A: GT FDG native reconstruction; isolate representation/decoder limitations.
+                              item["reference_fdg"] = mesh_metrics(converter,row,sample,record,
+                                  sample["fdg_offsets"].cuda(),None,prefix+"_reference_fdg")
+                              cache = model.encode(cond)
+                              coarse = cache["coarse_logits"][0].sigmoid() >= mc.structure_threshold
+                              target = sample["coarse_target"].cuda().bool().reshape_as(coarse)
+                              overlap = int((coarse & target).sum())
+                              item.update(coarse_pred_cells=int(coarse.sum()),
+                                  coarse_recall=overlap/max(int(target.sum()),1),
+                                  coarse_precision=overlap/max(int(coarse.sum()),1))
+                              parts = [model.predict_at_coords(cache, p[None]) for p in gt.split(8192)]
+                              offsets = torch.cat([p["dual_offsets"][0] for p in parts])
+                              logits = torch.cat([p["intersected_logits"][0] for p in parts])
+                              active = torch.cat([p["fine_logits"][0] for p in parts]).sigmoid()
+                              item["fine_recall_at_gt"] = float((active >= mc.fine_threshold).float().mean())
+                              item["offset_mae_voxel"] = float((offsets-sample["fdg_offsets"].cuda()).abs().mean())
+                              # B/C: GT coordinates, first GT flags then predicted flags.
+                              item["oracle_topology"] = mesh_metrics(converter,row,sample,record,
+                                  offsets,None,prefix+"_oracle_topology")
+                              item["oracle_coordinates"] = mesh_metrics(converter,row,sample,record,
+                                  offsets,logits,prefix+"_oracle_coordinates")
+                              # D: independent generation, no GT size, coordinates or intersection flags.
+                              try:
+                                  pred = model.predict(cond)[0]
+                                  pc = pred["coords"]
+                                  hit = int(torch.isin(ids(pc,mc.resolution),ids(gt,mc.resolution)).sum())
+                                  item.update(pred_cells=len(pc), fdg_iou=hit/max(len(gt)+len(pc)-hit,1),
+                                      fine_recall=hit/max(len(gt),1), fine_precision=hit/max(len(pc),1))
+                                  if pred["valid"]:
+                                      item["autonomous"] = mesh_metrics(converter,row,sample,
+                                          {**record,"coords":pc},pred["dual_offsets"],pred["intersected_logits"],
+                                          prefix+"_autonomous")
+                                  else:
+                                      item["autonomous"] = {"error":"no valid predicted cells"}
+                              except (RuntimeError, ValueError) as exc:
+                                  item["autonomous"] = {"error_type":type(exc).__name__,"error":str(exc)}
+                              report["results"].append(item)
+                              save()
+                              print(json.dumps(item,ensure_ascii=False,allow_nan=False),flush=True)
+                  dataset.close()
+                  dataset = None
+                  del model, cache, parts, offsets, logits, active, cond
+                  torch.cuda.empty_cache()
+              report["complete"] = True
+          finally:
+              if dataset is not None:
+                  dataset.close()
+              report.update(peak_allocated_mib=round(torch.cuda.max_memory_allocated()/2**20,2),
+                            peak_reserved_mib=round(torch.cuda.max_memory_reserved()/2**20,2))
+              save()
+              print(json.dumps({"complete":report["complete"],"evaluations":len(report["results"]),
+                                "peak_reserved_mib":report["peak_reserved_mib"]}),flush=True)
           PY
