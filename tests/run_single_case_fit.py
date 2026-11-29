@@ -32,7 +32,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 8192, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "factorial_ablation", "prior_run": "46222193769-1", "results": []}
+                       "input_augmentation": False, "experiment": "warm_start_long_fit", "prior_run": "46227556687-1", "initial_checkpoint": "outputs/training/fdg-b1-46175537376/last.pt", "steps": 6000, "lr": 1e-4, "sampling": "balanced_weighted", "fresh_optimizer": True, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -199,9 +199,18 @@ class SingleCaseExperiment:
         return {**self.batch,"fine_coords":query[None],"fine_active":mask.float()[None],
                 "fdg_target_offsets":offsets[None],"fdg_target_intersected":flags[None]}
 
-    def fit(self, mode, steps=600):
+    def fit(self, mode, steps=6000):
+        """保持 A 组采样、损失及网络不变，仅加载原始权重并增加训练步数。"""
         set_global_seeds(self.report["seed"])
         model = self.new_model()
+        initial = self.project / self.report["initial_checkpoint"]
+        if not initial.is_file():
+            raise FileNotFoundError(initial)
+        epoch, initial_loss, _ = load_checkpoint(str(initial), model, strict=True, map_location="cpu")
+        if epoch != 100 or not np.isfinite(initial_loss):
+            raise ValueError(f"expected baseline epoch 100, got {epoch}, {initial_loss}")
+        self.report.update(initial_epoch=epoch, initial_loss=float(initial_loss))
+        self.evaluate(model, "warm_start_0", export=True)
         generator = torch.Generator(device="cuda").manual_seed(self.report["seed"])
         lc = FDGLossConfig(max_positive_weight=20. if mode.endswith("_weighted") else 1.)
         loss = CrownFDGLoss(lc).cuda()
@@ -220,19 +229,23 @@ class SingleCaseExperiment:
             terms["loss"].backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
             opt.step()
-            if step in (1,50,100,200,300,400,500,600):
+            if step == 1 or step % 100 == 0 or step == steps:
                 self.emit({"mode":mode,"step":step,
                            "positive_fraction":float(batch["fine_active"].mean()),
                            "losses":{k:float(v.detach()) for k,v in terms.items() if v.numel()==1},
                            "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
                            "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20})
-            if step in (100,300,600):
-                self.evaluate(model,f"{mode}_{step}",export=step==steps)
-                save_checkpoint(save_path=str(self.output/(mode+"_last.pt")),network=model,
+            if step % 500 == 0 or step == steps:
+                label = f"warm_start_{step:05d}"
+                save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
                     optimizer=opt,loss=float(terms["loss"].detach()),curr_iter=step,
                     extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
-                                "loss_config":asdict(lc),"experiment":mode,"research_only":True},
+                                "loss_config":asdict(lc),"experiment":"warm_start_long_fit",
+                                "initial_checkpoint":self.report["initial_checkpoint"],
+                                "seed":self.report["seed"],"query_count":self.report["query_count"],
+                                "jaw_points":self.report["jaw_points"],"research_only":True},
                     save_best_only=False)
+                self.evaluate(model,label,export=True)
         del model,opt,loss
         torch.cuda.empty_cache()
 
@@ -295,15 +308,7 @@ class SingleCaseExperiment:
         self.report.update(gt_cells=len(self.gt),gt_coarse_cells=len(self.active_parents),
                            background_shell_cells=len(self.shell_parents))
         self.save()
-        weights=self.project/"outputs/regression/runs/46222193769-1"
-        for name in ("balanced_last","candidate_last"):
-            model=self.new_model()
-            load_checkpoint(str(weights/(name+".pt")),model,strict=True,map_location="cpu")
-            self.evaluate(model,"baseline_"+name,export=True)
-            del model
-            torch.cuda.empty_cache()
-        for mode in ("balanced_unweighted","candidate_weighted"):
-            self.fit(mode)
+        self.fit("balanced_weighted", steps=self.report["steps"])
         self.report["complete"]=True
         self.save()
 
