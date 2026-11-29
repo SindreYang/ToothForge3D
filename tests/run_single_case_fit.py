@@ -31,8 +31,8 @@ class SingleCaseExperiment:
         self.report = {"stage": "single_case_fit", "complete": False,
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
-                       "query_count": 8192, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "continued_long_fit", "prior_run": "46230218028-1", "initial_checkpoint": "outputs/regression/runs/46230218028-1/warm_start_06000.pt", "steps": 18000, "lr": 1e-4, "sampling": "balanced_weighted", "fresh_optimizer": False, "results": []}
+                       "query_count": 32768, "jaw_points": 4096, "seed": 1024,
+                       "input_augmentation": False, "experiment": "continued_long_fit", "prior_run": "46231999845-1", "initial_checkpoint": "outputs/regression/runs/46231999845-1/continued_24000.pt", "steps": 24000, "lr": 1e-4, "sampling": "balanced_weighted", "fresh_optimizer": False, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -200,7 +200,7 @@ class SingleCaseExperiment:
                 "fdg_target_offsets":offsets[None],"fdg_target_intersected":flags[None]}
 
     def fit(self, mode, steps=6000):
-        """继续6000步检查点及优化器，保持采样、损失和网络不变。"""
+        """继续24000步检查点及优化器，仅增加查询密度。"""
         set_global_seeds(self.report["seed"])
         model = self.new_model()
         initial = self.project / self.report["initial_checkpoint"]
@@ -208,16 +208,15 @@ class SingleCaseExperiment:
             raise FileNotFoundError(initial)
         opt = torch.optim.AdamW(model.parameters(),lr=1e-4,weight_decay=.01,betas=(.9,.95))
         epoch, initial_loss, _ = load_checkpoint(str(initial), model, optimizer=opt, strict=True, map_location="cpu")
-        if epoch != 6000 or not np.isfinite(initial_loss):
-            raise ValueError(f"expected step 6000, got {epoch}, {initial_loss}")
+        if epoch != 24000 or not np.isfinite(initial_loss):
+            raise ValueError(f"expected step 24000, got {epoch}, {initial_loss}")
         self.report.update(initial_epoch=epoch, initial_loss=float(initial_loss))
-        self.evaluate(model, "continued_06000", export=True)
-        generator = torch.Generator(device="cuda").manual_seed(self.report["seed"])
+        self.evaluate(model, "dense_24000", export=True)
+        generator = torch.Generator(device="cuda").manual_seed(self.report["seed"] + 24000)
         lc = FDGLossConfig(max_positive_weight=20. if mode.endswith("_weighted") else 1.)
         loss = CrownFDGLoss(lc).cuda()
-        # 复现前6000步的查询随机流，避免重复同一序列。
-        for _ in range(epoch):
-            self.make_query(mode,generator)
+        # 查询数量改变，采用独立可复现随机流，不重放旧采样。
+        self.report["query_seed"] = self.report["seed"] + 24000
         torch.cuda.reset_peak_memory_stats()
         for step in range(epoch+1,epoch+steps+1):
             model.train()
@@ -239,7 +238,7 @@ class SingleCaseExperiment:
                            "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
                            "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20})
             if step % 2000 == 0 or step == epoch+steps:
-                label = f"continued_{step:05d}"
+                label = f"dense_{step:05d}"
                 save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
                     optimizer=opt,loss=float(terms["loss"].detach()),curr_iter=step,
                     extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
@@ -270,7 +269,7 @@ class SingleCaseExperiment:
         self.mc=LightFDGConfig()
         self.converter=CrownFDG(FDGConfig(resolution=self.mc.resolution,padding_ratio=self.mc.padding_ratio))
         ds=FDGDataset(gate.database,resolution=self.mc.resolution,coarse_resolution=self.mc.coarse_resolution,
-                      padding_ratio=self.mc.padding_ratio,query_count=8192,jaw_points=4096,
+                      padding_ratio=self.mc.padding_ratio,query_count=self.report["query_count"],jaw_points=4096,
                       augment=False,seed=self.report["seed"])
         try:
             row=ds.reader[index]
