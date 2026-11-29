@@ -141,14 +141,14 @@ class MultiCaseExperiment:
         self.project,self.source,self.output = project,source,output
         self.output.mkdir(parents=True,exist_ok=True)
         self.report = {
-            "stage":"spatial_condition_ablation","experiment":"spatial_condition_100_cases",
+            "stage":"spatial_condition_ablation","experiment":"spatial_coarse_recall_ablation",
             "research_only":True,"complete":False,"seed":1024,
-            "initial_checkpoint":"outputs/regression/runs/46278601185-1/joint_2000.pt",
-            "initial_step":2000,"steps":12000,"batch_size":1,"query_count":32768,
+            "initial_checkpoint":"outputs/regression/runs/46289688525-1/spatial_fusion_14000.pt",
+            "initial_step":14000,"steps":20000,"batch_size":1,"query_count":32768,
             "jaw_points":4096,"head_lr":3e-4,"backbone_lr":3e-5,"precision":"float32",
             "query_seed":155024,"augment":False,"coarse_threshold":.5,"fine_threshold":.5,
             "manifest":"outputs/regression/runs/46278601185-1/multi_case_manifest.json",
-            "arms":["global_control","spatial_fusion"],"results":[]}
+            "arms":["coarse_control","coarse_recall"],"results":[]}
         self.mc = LightFDGConfig()
         self.converter = CrownFDG(FDGConfig(resolution=self.mc.resolution,padding_ratio=self.mc.padding_ratio))
 
@@ -373,7 +373,8 @@ class MultiCaseExperiment:
         n = len(self.gt)
         coarse = cache["coarse_logits"].float()
         target = self.batch["coarse_target"].float()
-        coarse_loss = CrownFDGLoss._safe_bce(coarse,target,20.)+CrownFDGLoss._dice(coarse,target)
+        coarse_weight = 40. if self.arm=="coarse_recall" else 20.
+        coarse_loss = CrownFDGLoss._safe_bce(coarse,target,coarse_weight)+CrownFDGLoss._dice(coarse,target)
         fine = out["fine_logits"].float()
         fine_loss = .5*(F.softplus(-fine[:n]).mean()+F.softplus(fine[n:]).mean())
         flags = out["intersected_logits"].float()
@@ -524,39 +525,15 @@ class MultiCaseExperiment:
         sample = train[0]["sample"]
         base = create_light_fdg_model(image_dim=sample["view_features"].shape[-1],
                    margin_points=sample["margin_line"].shape[0],config=self.mc)
-        control = WideFDGModel(base.condition_encoder,self.mc).cuda()
+        model = SpatialFDGModel(base.condition_encoder,self.mc).cuda()
         del base
         epoch,initial_loss,_ = load_checkpoint(str(self.project/self.report["initial_checkpoint"]),
-                                      control,strict=True,map_location="cpu")
+                                      model,strict=True,map_location="cpu")
         if epoch!=self.report["initial_step"] or not np.isfinite(initial_loss):
             raise ValueError("wrong initial checkpoint")
-        model = control
-        if self.arm=="spatial_fusion":
-            model = SpatialFDGModel(control.condition_encoder,self.mc).cuda()
-            missing,unexpected = model.load_state_dict(control.state_dict(),strict=False)
-            expected = {k for k in model.state_dict() if k.startswith("spatial_")}
-            if set(missing)!=expected or unexpected:
-                raise RuntimeError("unexpected spatial model state mismatch")
-            self.activate(train[0])
-            control.eval()
-            model.eval()
-            with torch.no_grad(),torch.random.fork_rng(devices=[torch.cuda.current_device()]):
-                torch.manual_seed(self.report["seed"])
-                before = control.encode(self.condition)
-                torch.manual_seed(self.report["seed"])
-                after = model.encode(self.condition)
-                if not torch.allclose(before["coarse_logits"],after["coarse_logits"],atol=1e-4,rtol=1e-4):
-                    raise RuntimeError("spatial branch must preserve initial prediction")
-                for key in ("fine_logits","dual_offsets","intersected_logits"):
-                    a = control.predict_at_coords(before,self.gt[:2048][None])[key]
-                    b = model.predict_at_coords(after,self.gt[:2048][None])[key]
-                    if not torch.allclose(a,b,atol=1e-4,rtol=1e-4):
-                        raise RuntimeError("spatial branch must preserve initial fine prediction")
-            del before,after,a,b,control
-            self.emit({"event":"spatial_initial_equivalence","arm":self.arm,"pass":True,
-                       "new_parameter_tensors":len(missing)})
-        else:
-            del control
+        self.emit({"event":"coarse_loss_ablation","arm":self.arm,
+                   "positive_weight":40. if self.arm=="coarse_recall" else 20.,
+                   "strict_checkpoint":True})
         self.emit({"event":"initialization_verified","arm":self.arm,"source_step":epoch,
                    "initial_loss":float(initial_loss),"parameters":sum(p.numel() for p in model.parameters())})
         set_global_seeds(self.report["seed"])
@@ -602,7 +579,7 @@ class MultiCaseExperiment:
                                     "model_class":type(model).__name__,"feature_sampling":"trilinear",
                                     "offset_fourier":True,"offset_capacity":True,"class_capacity":True,
                                     "wide_hidden":256,"wide_layers":4,"class_hidden":256,"class_layers":4,
-                                    "experiment":"spatial_condition_100_cases","research_only":True,
+                                    "experiment":"spatial_coarse_recall_ablation","research_only":True,
                                     "arm":self.arm,"source_step":self.report["initial_step"],
                                     "initial_checkpoint":self.report["initial_checkpoint"],
                                     "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
