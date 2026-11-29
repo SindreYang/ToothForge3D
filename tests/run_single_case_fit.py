@@ -175,9 +175,10 @@ class ConditionExperiment:
         out["size_known"] = torch.zeros_like(out["size_known"],dtype=torch.bool)
         return out
 
-    def build_cache(self,model,cond,scale,*,override_size=None):
-        """保持原病例FDG规范空间不变，仅改变编码条件；复用原空间主干公式。"""
-        encoded = model.condition_encoder(**cond)
+    def build_cache(self,model,cond,scale,*,override_size=None,encoded=None):
+        """保持原病例FDG规范空间不变，允许复用同一次条件编码以验证空间前向。"""
+        if encoded is None:
+            encoded = model.condition_encoder(**cond)
         g = encoded["global_condition"]
         size = encoded["effective_size"].float() if override_size is None else override_size.float()
         vol = model.grid.expand(len(g),-1,-1,-1,-1)
@@ -297,24 +298,53 @@ class ConditionExperiment:
                 if donor_case is None:
                     raise ValueError("no same-jaw donor")
                 donor = self.inputs(donor_case)
-                baseline = model.encode(cond)
+                # PTv3 在 eval 时仍可能 shuffle_orders，不能用两次独立编码校验空间公式。
+                # 捕获原生 encode() 实际使用的条件输出；所有干预使用同一随机种子。
+                case_seed = self.report["seed"] + case["slot"]
+                def reset_seed():
+                    torch.random.default_generator.manual_seed(case_seed)
+                    torch.cuda.manual_seed(case_seed)
+                capture = {}
+                def remember(module,args,result):
+                    capture["encoded"] = result
+                handle = model.condition_encoder.register_forward_hook(remember)
+                try:
+                    reset_seed()
+                    baseline = model.encode(cond)
+                finally:
+                    handle.remove()
+                encoded = capture["encoded"]
                 scale = baseline["scale_mm"]
                 expected_center,expected_scale = self.converter.get_condition_frame(case["sample"]["margin_line"].numpy())
                 frame_error = abs(float(scale[0])-float(case["sample"]["fdg_scale_mm"]))
                 center_error = float(np.linalg.norm(expected_center-case["sample"]["fdg_center_mm"].numpy()))
                 frame_error = max(frame_error,abs(expected_scale-float(scale[0])))
-                check = self.build_cache(model,cond,scale)
+                check = self.build_cache(model,cond,scale,encoded=encoded)
                 if not torch.allclose(check["coarse_logits"],baseline["coarse_logits"],atol=1e-4,rtol=1e-4):
-                    raise RuntimeError("fixed-frame diagnostic cache differs from original forward")
+                    raise RuntimeError("same-encoding fixed-frame cache differs from original forward")
+                # 独立重复前向使用同种子，量化残余非确定性，不能混为条件效应。
+                reset_seed()
+                repeated = model.encode(cond)
+                repeat_coarse = float((repeated["coarse_logits"].sigmoid()-baseline["coarse_logits"].sigmoid()).abs().mean())
+                repeat_global = float((repeated["global"]-baseline["global"]).square().mean().sqrt())
+                repeat_volume = float((repeated["volume"]-baseline["volume"]).square().mean().sqrt())
+                if not torch.allclose(repeated["coarse_logits"],baseline["coarse_logits"],atol=1e-4,rtol=1e-4):
+                    self.emit({"event":"repeat_variability","step":step,"slot":case["slot"],
+                        "split":case["split"],"coarse_prob_delta_mean":repeat_coarse,
+                        "global_delta_rms":repeat_global,"volume_delta_rms":repeat_volume})
                 globals_by_split.setdefault(case["split"],[]).append(baseline["global"][0].cpu())
                 row = {"event":"case","step":step,"split":case["split"],"slot":case["slot"],
                        "fdi":case["fdi"],"donor_fdi":donor_case["fdi"],
                        "frame_scale_error_mm":frame_error,"frame_center_error_mm":center_error,
-                       "mode":"baseline",**self.evaluate(model,baseline,case)}
+                       "mode":"baseline","repeat_coarse_prob_delta_mean":repeat_coarse,
+                       "repeat_global_delta_rms":repeat_global,"repeat_volume_delta_rms":repeat_volume,
+                       **self.evaluate(model,baseline,case)}
                 rows.append(row)
                 self.emit(row)
                 for name,variant,override in self.variants(cond,donor,case):
-                    cache = self.build_cache(model,variant,scale,override_size=override)
+                    reset_seed()
+                    cache = self.build_cache(model,variant,scale,override_size=override,
+                        encoded=encoded if name=="oracle_size_spatial_only" else None)
                     item = {"event":"case","step":step,"split":case["split"],"slot":case["slot"],
                             "fdi":case["fdi"],"mode":name,"diagnostic_only":True,
                             **self.evaluate(model,cache,case,baseline)}
@@ -333,7 +363,8 @@ class ConditionExperiment:
                     keys = ("coarse_iou","coarse_recall","autonomous_iou_unbounded","gt_parent_fine_iou",
                             "gt_cell_fine_recall","offset_mae_on_gt","offset_saturation","size_mae_mm",
                             "effective_size_mae_mm","intersection_recall_on_gt","global_cosine",
-                            "global_delta_rms","volume_delta_rms","coarse_prob_delta_mean","offset_delta_on_gt")
+                            "global_delta_rms","volume_delta_rms","coarse_prob_delta_mean","offset_delta_on_gt",
+                            "repeat_coarse_prob_delta_mean","repeat_global_delta_rms","repeat_volume_delta_rms")
                     self.emit({"event":"diagnostic_summary","step":step,"split":split,"mode":mode,
                                "cases":len(selected),"within_capacity_count":sum(x["within_capacity"] for x in selected),
                                **{k:float(np.mean([x[k] for x in selected])) for k in keys if k in selected[0]}})
