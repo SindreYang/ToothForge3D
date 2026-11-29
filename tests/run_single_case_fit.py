@@ -33,7 +33,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 32768, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "frozen_offset_fp32_diagnosis", "prior_run": "46254925207-1", "initial_checkpoint": "outputs/regression/runs/46254925207-1/fourier_106000.pt", "steps": 12000, "arms": ["offset_fp32"], "lr": 1e-3, "initial_step": 106000, "sampling": "all_gt_active_cells", "fresh_optimizer": True, "frozen_backbone": True, "results": []}
+                       "input_augmentation": False, "experiment": "offset_geometry_loss_ablation", "prior_run": "46262106379-1", "initial_checkpoint": "outputs/regression/runs/46262106379-1/offset_fp32_118000.pt", "steps": 12000, "arms": ["offset_control", "offset_edge", "offset_normal"], "lr": 3e-4, "initial_step": 118000, "edge_weight": 0.5, "normal_weight": 0.1, "sampling": "all_gt_active_cells", "fresh_optimizer": True, "frozen_backbone": True, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -159,6 +159,54 @@ class SingleCaseExperiment:
                 "within_parent_delta_mae":pair_mae(~boundary),
                 "neighbor_pairs":len(left),"cross_parent_pairs":int(boundary.sum())}
 
+    @torch.no_grad()
+    def prepare_geometry(self):
+        """真实 FDG 固定三角拓扑；验证顶点索引与体素坐标的对应，不假定排序。"""
+        center,scale = self.converter.get_condition_frame(self.sample["margin_line"].numpy())
+        frame = {"coords":self.gt,"dual_offsets":self.offsets,"intersected":self.flags,
+                 "center_mm":center,"scale_mm":scale,"resolution":self.mc.resolution}
+        vertices,faces = self.converter.get_mesh(frame)
+        expected = ((self.gt.float()+self.offsets.float())/self.mc.resolution-.5)*scale
+        expected += torch.as_tensor(center,device=expected.device,dtype=expected.dtype)
+        # 原生解码仅保留有面片引用的顶点；用实际坐标映射并验证，而非盲目索引。
+        if len(vertices)==len(expected) and torch.allclose(vertices,expected,atol=1e-4,rtol=0):
+            mapping = torch.arange(len(expected),device=expected.device)
+        else:
+            from scipy.spatial import cKDTree
+            distance,index = cKDTree(expected.cpu().numpy()).query(vertices.cpu().numpy(),k=1)
+            if float(distance.max())>1e-4 or len(np.unique(index))!=len(index):
+                raise ValueError("FDG vertex mapping ambiguous; refusing geometric supervision")
+            mapping = torch.as_tensor(index,device=expected.device,dtype=torch.long)
+        faces = mapping[faces.long()]
+        pos = self.gt.float()+self.offsets.float()
+        tri = pos[faces]
+        cross = torch.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0],dim=-1)
+        valid = cross.norm(dim=-1)>1e-6
+        self.geom_faces = faces[valid]
+        self.geom_normals = F.normalize(cross[valid],dim=-1,eps=1e-8)
+        if not len(self.geom_faces):
+            raise ValueError("no nondegenerate reference FDG triangles")
+        edges = torch.cat((self.geom_faces[:,[0,1]],self.geom_faces[:,[1,2]],self.geom_faces[:,[2,0]]))
+        self.geom_edges = torch.unique(edges.sort(dim=1).values,dim=0)
+        a,b = self.geom_edges.T
+        self.geom_edge_vectors = pos[b]-pos[a]
+        self.report.update(geometry_faces=len(self.geom_faces),geometry_edges=len(self.geom_edges),
+                           excluded_degenerate_faces=int((~valid).sum()),
+                           geometry_reference="true_fdg_fixed_faces")
+        self.save()
+
+    def geometry_terms(self, offsets):
+        """差分监督保留真实边向量，法线监督保持真实局部方向；不做无条件平滑。"""
+        pos = self.gt.float()+offsets.float()
+        a,b = self.geom_edges.T
+        edge = F.smooth_l1_loss(pos[b]-pos[a],self.geom_edge_vectors,beta=.1)
+        tri = pos[self.geom_faces]
+        cross = torch.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0],dim=-1)
+        normals = F.normalize(cross,dim=-1,eps=1e-6)
+        dot = (normals*self.geom_normals).sum(-1).clamp(-1,1)
+        normal = (1-dot).mean()
+        return edge,normal,dot,cross.norm(dim=-1)
+
     @torch.inference_mode()
     def evaluate(self, model, label, *, export=False):
         """候选完全由输入条件及网络产生；GT 仅用于评估，不用于选择坐标。"""
@@ -211,6 +259,16 @@ class SingleCaseExperiment:
                   "intersection_recall":tp/max(int(true_flags.sum()),1),
                   "threshold_sweep":sweep}
         result["offset_statistics"] = self.offset_stats(offsets)
+        edge,normal,dot,area = self.geometry_terms(offsets)
+        angle = torch.rad2deg(torch.acos(dot))
+        result["geometry_diagnostics"] = {
+            "edge_smooth_l1":float(edge),"normal_loss":float(normal),
+            "normal_angle_mean_deg":float(angle.mean()),
+            "normal_angle_p95_deg":float(torch.quantile(angle,.95)),
+            "flipped_face_fraction":float((dot<0).float().mean()),
+            "near_degenerate_faces":int((area<=1e-6).sum()),
+            "gt_assisted":True}
+
         if export:
             # 真实连接+预测偏移，独立观察阶梯条纹，不计作自主生成。
             result["gt_assisted_offset_mesh"] = self.mesh_metrics(
@@ -291,7 +349,7 @@ class SingleCaseExperiment:
                 "fdg_target_offsets":offsets[None],"fdg_target_intersected":flags[None]}
 
     def fit(self, mode, steps=12000, *, arm):
-        """固定真实训练病例，冻结全部旧参数，只优化已有 Fourier 偏移残差头。"""
+        """同一118000步起点、冻结主干、FP32，分别对比差分和法线监督。"""
         set_global_seeds(self.report["seed"])
         model = self.new_model()
         width = model.local_head[0].in_features + 42
@@ -314,30 +372,27 @@ class SingleCaseExperiment:
             trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
             total_parameters=sum(p.numel() for p in model.parameters()),
             training_cells=len(self.gt))
-        # 先保存固定0.5、标签轴均值与全真实偏移：全部 GT 辅助，不是自主预测。
+        # 固定真实拓扑只用于训练监督及诊断；自主生成不读取真实坐标。
+        self.prepare_geometry()
+        edge_weight = self.report["edge_weight"] if arm=="offset_edge" else 0.
+        normal_weight = self.report["normal_weight"] if arm=="offset_normal" else 0.
         with torch.no_grad():
-            for label,offset in (
-                ("constant_center",torch.full_like(self.offsets,.5)),
-                ("constant_gt_mean",self.offsets.mean(0,keepdim=True).expand_as(self.offsets)),
-                ("true_offset",self.offsets)):
-                mesh = self.mesh_metrics({"valid":True,"coords":self.gt,"dual_offsets":offset,
-                     "intersected_logits":self.flags.float()*40-20},label)
-                self.emit({"label":label,"gt_assisted":True,"mesh":mesh,
-                           "offset_statistics":self.offset_stats(offset)})
             cache = model.encode(self.condition)
             before = model.predict_at_coords(cache,self.gt[None])
             initial_fine = before["fine_logits"].detach().clone()
             initial_flags = before["intersected_logits"].detach().clone()
         self.evaluate(model,f"{arm}_{epoch}",export=True)
         # 缓存冻结特征；每步覆盖全部真实活跃体素，不混入背景或分类损失。
-        # 全程FP32，使用原SmoothL1 beta=0.1，下一轮才单独加入差分/法线监督。
+        # 全程FP32，三组只改变几何监督项；原偏移 SmoothL1 beta=0.1 不变。
         torch.cuda.reset_peak_memory_stats()
         for step in range(epoch+1,epoch+steps+1):
             opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda",enabled=False):
                 prediction = model.predict_at_coords(cache,self.gt[None])
                 pred = prediction["dual_offsets"][0].float()
-                loss = F.smooth_l1_loss(pred,self.offsets.float(),beta=.1)
+                offset_loss = F.smooth_l1_loss(pred,self.offsets.float(),beta=.1)
+                edge_loss,normal_loss,_,_ = self.geometry_terms(pred)
+                loss = offset_loss + edge_weight*edge_loss + normal_weight*normal_loss
             if not bool(torch.isfinite(loss)):
                 raise FloatingPointError("nonfinite offset loss")
             loss.backward()
@@ -346,6 +401,8 @@ class SingleCaseExperiment:
             if step%100==0 or step==epoch+steps:
                 self.emit({"mode":mode,"arm":arm,"step":step,"loss":float(loss.detach()),
                     "offset_mae":float((pred.detach()-self.offsets).abs().mean()),
+                    "offset_loss":float(offset_loss.detach()),"edge_loss":float(edge_loss.detach()),
+                    "normal_loss":float(normal_loss.detach()),
                     "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
                     "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20})
             if step%2000==0 or step==epoch+steps:
@@ -357,7 +414,8 @@ class SingleCaseExperiment:
                 save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
                     optimizer=opt,loss=float(loss.detach()),curr_iter=step,
                     extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
-                                "experiment":"frozen_offset_fp32_diagnosis",
+                                "experiment":"offset_geometry_loss_ablation","arm":arm,
+                                "edge_weight":edge_weight,"normal_weight":normal_weight,
                                 "feature_sampling":"trilinear","offset_fourier":True,
                                 "fourier_frequencies":[1,2,4,8,16,32,64],
                                 "frozen_backbone":True,"training_precision":"float32",
