@@ -32,7 +32,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 8192, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "results": []}
+                       "input_augmentation": False, "experiment": "factorial_ablation", "prior_run": "46222193769-1", "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -89,12 +89,12 @@ class SingleCaseExperiment:
         probs = cache["coarse_logits"][0].sigmoid().flatten()
         r, c = self.mc.resolution, self.mc.coarse_resolution
         stride = r//c
-        parent_ids = torch.where(probs >= .5)[0]
+        parent_ids = torch.where(probs >= .1)[0]
         parents = self.coords(parent_ids, c)
         children = torch.cartesian_prod(*(torch.arange(stride, device="cuda"),)*3)
         # 分块覆盖全部预测候选，不因生产上限而截断；仅统计，不解码超限网格。
-        fine_thresholds = (.5, .7, .85, .95, .98, .99)
-        coarse_thresholds = (.5, .7, .85, .95)
+        fine_thresholds = (.1, .2, .3, .4, .5, .7, .85, .95, .98, .99)
+        coarse_thresholds = (.1, .2, .3, .4, .5, .7, .85, .95)
         rows = {(a,b): [0,0] for a in coarse_thresholds for b in fine_thresholds}
         for start in range(0, len(parents), 128):
             p = parents[start:start+128]
@@ -126,7 +126,7 @@ class SingleCaseExperiment:
         flags = torch.cat([x["intersected_logits"][0] for x in g]).sigmoid() >= .5
         true_flags = self.flags.bool()
         tp = int((flags & true_flags).sum())
-        result = {"label":label,"gt_cells":gt_count,"default":sweep[0],
+        result = {"label":label,"gt_cells":gt_count,"default":next(x for x in sweep if x["coarse_threshold"]==.5 and x["fine_threshold"]==.5),
                   "best_train_threshold":max(sweep,key=lambda x:x["iou"]),
                   "offset_mae_voxel":float((offsets-self.offsets).abs().mean()),
                   "intersection_precision":tp/max(int(flags.sum()),1),
@@ -135,7 +135,7 @@ class SingleCaseExperiment:
         if export:
             # 默认阈值始终报告。训练病例上选择的最佳合法阈值是诊断，
             # 不将其当作已验证的生产阈值，也不改变生产模型配置。
-            choices = [("default",sweep[0])]
+            choices = [("default",result["default"])]
             legal = [x for x in sweep if x["within_capacity"]]
             if legal:
                 choices.append(("calibrated",max(legal,key=lambda x:x["iou"])))
@@ -158,7 +158,7 @@ class SingleCaseExperiment:
     def make_query(self, mode, generator):
         """两组使用相同条件、查询数、随机种子；仅改变采样及类别权重。"""
         n = self.report["query_count"]
-        if mode == "balanced":
+        if mode.startswith("balanced"):
             # 复现50%正例+局部/全局负例的旧策略；不读取新条件。
             pos = self.gt[torch.randperm(len(self.gt), device="cuda", generator=generator)[:n//2]]
             if len(pos)<n//2:
@@ -203,7 +203,7 @@ class SingleCaseExperiment:
         set_global_seeds(self.report["seed"])
         model = self.new_model()
         generator = torch.Generator(device="cuda").manual_seed(self.report["seed"])
-        lc = FDGLossConfig(max_positive_weight=20. if mode=="balanced" else 1.)
+        lc = FDGLossConfig(max_positive_weight=20. if mode.endswith("_weighted") else 1.)
         loss = CrownFDGLoss(lc).cuda()
         opt = torch.optim.AdamW(model.parameters(),lr=1e-4,weight_decay=.01,betas=(.9,.95))
         torch.cuda.reset_peak_memory_stats()
@@ -295,14 +295,14 @@ class SingleCaseExperiment:
         self.report.update(gt_cells=len(self.gt),gt_coarse_cells=len(self.active_parents),
                            background_shell_cells=len(self.shell_parents))
         self.save()
-        weights=self.project/"outputs/training/fdg-b1-46175537376"
-        for name in ("best","last"):
+        weights=self.project/"outputs/regression/runs/46222193769-1"
+        for name in ("balanced_last","candidate_last"):
             model=self.new_model()
             load_checkpoint(str(weights/(name+".pt")),model,strict=True,map_location="cpu")
             self.evaluate(model,"baseline_"+name,export=True)
             del model
             torch.cuda.empty_cache()
-        for mode in ("balanced","candidate"):
+        for mode in ("balanced_unweighted","candidate_weighted"):
             self.fit(mode)
         self.report["complete"]=True
         self.save()
