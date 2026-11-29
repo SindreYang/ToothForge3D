@@ -16,7 +16,7 @@ concurrency:
 jobs:
   real-regression:
     # Only this trusted internal branch (never fork PRs).
-    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/scan-only-fdg-pipeline') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'feat/scan-only-fdg-pipeline' || github.head_ref == 'feat/fdg-single-case-fit')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 1440
     env:
@@ -99,6 +99,19 @@ jobs:
             model_only=true
             reconstruct_only=true
           fi
+          single_case_only=false
+          if git log -1 --format=%B | grep -Fxq '[single-case-fit]' || [[ "${GITHUB_HEAD_REF:-}" == "feat/fdg-single-case-fit" ]]; then
+            model_only=true
+            single_case_only=true
+            persist_only=false
+            diagnostic_only=false
+            loss_only=false
+            train_only=false
+            infer_only=false
+            formal_only=false
+            reconstruct_only=false
+          fi
+          echo "single_case_only=$single_case_only" >> "$GITHUB_OUTPUT"
           echo "reconstruct_only=$reconstruct_only" >> "$GITHUB_OUTPUT"
           echo "formal_only=$formal_only" >> "$GITHUB_OUTPUT"
           echo "infer_only=$infer_only" >> "$GITHUB_OUTPUT"
@@ -228,7 +241,7 @@ jobs:
           "$TF_PYTHON" -m tests.diagnose_remaining >"$TF_RESULTS/diagnostic.log" 2>&1
           cat "$TF_RESULTS/diagnostic_aggregate.json"
       - name: Stage 2 model acceptance using checked local data
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true' && steps.setup.outputs.formal_only != 'true' && steps.setup.outputs.reconstruct_only != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true' && steps.setup.outputs.formal_only != 'true' && steps.setup.outputs.reconstruct_only != 'true' && steps.setup.outputs.single_case_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -587,3 +600,17 @@ jobs:
               print(json.dumps({"complete":report["complete"],"evaluations":len(report["results"]),
                                 "peak_reserved_mib":report["peak_reserved_mib"]}),flush=True)
           PY
+      - name: Single-case fitting preflight
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/prepare_ptv3_wheels.sh
+          "$TF_PYTHON" -m py_compile tests/run_single_case_fit.py
+          "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
+      - name: Single-case fitting and threshold comparison
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -u -m tests.run_single_case_fit 2>&1 | tee "$TF_RESULTS/single_case.log"
