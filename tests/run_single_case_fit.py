@@ -33,7 +33,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 32768, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "classification_topology_ablation", "prior_run": "46263932331-1", "initial_checkpoint": "outputs/regression/runs/46263932331-1/wide_normal_142000.pt", "steps": 12000, "arms": ["class_control", "class_topology"], "lr": 3e-4, "initial_step": 142000, "topology_weight": 0.5, "wide_hidden": 256, "wide_layers": 4, "edge_weight": 0.5, "normal_weight": 0.1, "sampling": "all_gt_plus_candidate_background", "fresh_optimizer": True, "frozen_backbone": True, "results": []}
+                       "input_augmentation": False, "experiment": "autonomous_local_mesh_repair", "prior_run": "46264794041-1", "initial_checkpoint": "outputs/regression/runs/46264794041-1/class_control_154000.pt", "steps": 0, "arms": ["repair"], "initial_step": 154000, "hole_perimeters_mm": [0.6, 1.2, 2.0], "margin_protection_mm": 0.3, "topology_weight": 0.5, "wide_hidden": 256, "wide_layers": 4, "edge_weight": 0.5, "normal_weight": 0.1, "sampling": "all_gt_plus_candidate_background", "fresh_optimizer": True, "frozen_backbone": True, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -105,14 +105,19 @@ class SingleCaseExperiment:
                 "dual_offsets":torch.sigmoid(raw[...,1:4])*2.0-.5,
                 "intersected_logits":flags}
 
-    def mesh_metrics(self, pred, label):
-        if not pred["valid"]:
-            return {"error": "no predicted cells"}
+    def mesh_metrics(self, pred, label, *, decoded=None):
         try:
-            center, scale = self.converter.get_condition_frame(self.sample["margin_line"].numpy())
-            v, f = self.converter.get_mesh({"coords": pred["coords"], "center_mm": center,
-                "scale_mm": scale, "resolution": self.mc.resolution},
-                dual_offsets=pred["dual_offsets"], intersected_logits=pred["intersected_logits"])
+            if decoded is None:
+                if not pred["valid"]:
+                    return {"error":"no predicted cells"}
+                center,scale = self.converter.get_condition_frame(self.sample["margin_line"].numpy())
+                v,f = self.converter.get_mesh({"coords":pred["coords"],"center_mm":center,
+                    "scale_mm":scale,"resolution":self.mc.resolution},
+                    dual_offsets=pred["dual_offsets"],intersected_logits=pred["intersected_logits"])
+            else:
+                v,f = decoded
+                v = torch.as_tensor(v,device="cuda",dtype=torch.float32)
+                f = torch.as_tensor(f,device="cuda",dtype=torch.long)
             if len(v) and len(f):
                 SindreMesh([v.cpu().numpy(), f.cpu().numpy()]).save(
                     str(self.output / (label + "_diagnostic.ply")))
@@ -386,129 +391,146 @@ class SingleCaseExperiment:
         layers.append(torch.nn.Linear(width,output))
         return torch.nn.Sequential(*layers).cuda()
 
-    def fit(self, mode, steps=12000, *, arm):
-        """冻结偏移与共享特征，独立训练粗分类和细体素/相交残差。"""
+    def margin_distance(self, points):
+        """仅用输入颈缘线，计算到闭合折线的最近距离。"""
+        line = self.batch["margin_line"][0].float()
+        points = torch.as_tensor(points,device=line.device,dtype=line.dtype)
+        direction = line.roll(-1,0)-line
+        norm = direction.square().sum(-1).clamp_min(1e-12)
+        values = []
+        for part in points.split(512):
+            delta = part[:,None]-line[None]
+            t = ((delta*direction[None]).sum(-1)/norm[None]).clamp(0,1)
+            values.append((delta-t[...,None]*direction[None]).square().sum(-1).amin(1).sqrt())
+        return torch.cat(values).cpu().numpy() if values else np.empty(0)
+
+    def boundary_points(self,v,f):
+        e = np.concatenate((f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]))
+        e,n = np.unique(np.sort(e,axis=1),axis=0,return_counts=True)
+        ids = np.unique(e[n==1])
+        p = v[ids]
+        return p[self.margin_distance(p)<=self.report["margin_protection_mm"]]
+
+    def split_nonmanifold(self,v,f):
+        from cumesh import CuMesh
+        mesh = CuMesh()
+        mesh.init(torch.as_tensor(v,device="cuda",dtype=torch.float32).contiguous(),
+                  torch.as_tensor(f,device="cuda",dtype=torch.int32).contiguous())
+        mesh.repair_non_manifold_edges()
+        rv,rf = mesh.read()
+        return rv.cpu().numpy(),rf.cpu().numpy()
+
+    def fill_local(self,v,f,limit):
+        """MeshLib 只填远离输入颈缘且周长受限的完整小环；不平滑原顶点。"""
+        from meshlib import mrmeshpy as mr
+        from meshlib import mrmeshnumpy as mn
+        mesh = SindreMesh([v,f]).to_meshlib
+        pts = mn.getNumpyVerts(mesh)
+        selected = []
+        inventory = []
+        for edge in mesh.topology.findHoleRepresentiveEdges():
+            ring = mesh.topology.getLeftRing(edge)
+            ids = [int(mesh.topology.org(e)) for e in ring]
+            if not ids:
+                continue
+            poly = pts[ids]
+            perimeter = float(mesh.holePerimeter(edge))
+            margin_min = float(self.margin_distance(poly).min())
+            inventory.append({"vertices":len(ids),"perimeter_mm":perimeter,
+                              "margin_min_mm":margin_min})
+            if margin_min>self.report["margin_protection_mm"] and perimeter<=limit:
+                selected.append(edge)
+        params = mr.FillHoleParams()
+        params.metric = mr.getUniversalMetric(mesh)
+        for edge in selected:
+            mr.fillHole(mesh,edge,params)
+        repaired = SindreMesh(mesh)
+        return repaired.vertices,repaired.faces,{"holes":inventory,"selected_holes":len(selected)}
+
+    @torch.inference_mode()
+    def fit(self,mode,steps=0,*,arm):
+        """不训练：冻结154000步网络，比较自主输出局部修复；GT仅用于最终评估。"""
         set_global_seeds(self.report["seed"])
         model = self.new_model()
-        width = model.local_head[0].in_features + 42
+        width = model.local_head[0].in_features+42
         model.offset_fourier = self.capacity_head(width,128,1,3)
-        model.offset_capacity = self.capacity_head(width,self.report["wide_hidden"],self.report["wide_layers"],3)
-        initial = self.project / self.report["initial_checkpoint"]
-        epoch, initial_loss, _ = load_checkpoint(str(initial),model,strict=True,map_location="cpu")
-        if epoch != self.report["initial_step"] or not np.isfinite(initial_loss):
-            raise ValueError(f"wrong checkpoint {epoch}, {initial_loss}")
-        model.predict_at_coords = MethodType(self.predict_trilinear,model)
-        model.requires_grad_(False)
-        model.coarse_head.requires_grad_(True)
+        model.offset_capacity = self.capacity_head(width,256,4,3)
         model.class_capacity = self.capacity_head(width,256,4,4)
-        torch.nn.init.zeros_(model.class_capacity[-1].weight)
-        torch.nn.init.zeros_(model.class_capacity[-1].bias)
+        epoch,initial_loss,_ = load_checkpoint(str(self.project/self.report["initial_checkpoint"]),
+                                              model,strict=True,map_location="cpu")
+        if epoch!=154000 or not np.isfinite(initial_loss):
+            raise ValueError("wrong checkpoint")
+        model.predict_at_coords = MethodType(self.predict_trilinear,model)
         model.eval()
-        trainable = [p for p in model.parameters() if p.requires_grad]
-        opt = torch.optim.AdamW(trainable,lr=self.report["lr"],weight_decay=.01,betas=(.9,.95))
-        generator = torch.Generator(device="cuda").manual_seed(self.report["seed"]+epoch)
         self.pairs = self.neighbor_pairs()
         self.prepare_geometry()
-        topology_weight = self.report["topology_weight"] if arm=="class_topology" else 0.
-        r,c = self.mc.resolution,self.mc.coarse_resolution
-        stride = r//c
-        with torch.no_grad():
-            cache = model.encode(self.condition)
-            initial_offset = model.predict_at_coords(cache,self.gt[None])["dual_offsets"].clone()
-            coarse_true = self.batch["coarse_target"][0].bool()
-            # 训练候选包含真实父格、邻域与原模型宽阈值预测父格；GT不参与自主推理。
-            parent_mask = coarse_true | (F.max_pool3d(coarse_true.float()[None,None],3,1,1)[0,0]>0)
-            parent_mask |= cache["coarse_logits"][0].sigmoid()>=.1
-            parents = torch.nonzero(parent_mask)
-            children = torch.cartesian_prod(*(torch.arange(stride,device="cuda"),)*3)
-            coords = (parents[:,None]*stride+children[None]).reshape(-1,3)
-            negative = coords[self.lookup[self.ids(coords)]<0]
-            # 每步完整覆盖真实活跃体素；负例半数来自初始网络高分错误候选。
-            # 固定缓存仅含输入条件提取特征，不含目标偏移；记录缓存与峰值。
-            def build(coords):
-                chunks = [model.predict_at_coords(cache,p[None],return_features=True) for p in coords.split(8192)]
-                return tuple(torch.cat([part[i][0] for part in chunks],dim=0) for i in range(3))
-            pos_feat,pos_fine,pos_flags = build(self.gt)
-            neg_feat,neg_fine,neg_flags = build(negative)
-            hard = torch.where(neg_fine.sigmoid()>=.35)[0]
-            if not len(hard):
-                hard = torch.arange(len(negative),device="cuda")
-            if not len(negative):
-                raise ValueError("empty classification background")
-        self.emit({"arm":arm,"event":"arm_configuration",
-                   "trainable_parameters":sum(p.numel() for p in trainable),
-                   "total_parameters":sum(p.numel() for p in model.parameters()),
-                   "topology_weight":topology_weight,"positive_cells":len(self.gt),
-                   "negative_pool":len(negative),"hard_negative_pool":len(hard),
-                   "feature_cache_mib":sum(x.numel()*x.element_size() for x in
-                       (pos_feat,pos_fine,pos_flags,neg_feat,neg_fine,neg_flags))/2**20,
-                   "gpu_free_total_mib":[n/2**20 for n in torch.cuda.mem_get_info()]})
-        self.evaluate(model,f"{arm}_{epoch}",export=True)
-        gt_flags = self.flags.float()
-        neg_count = max(1,self.report["query_count"]-len(self.gt))
-        coarse_label = coarse_true.float()
-        coarse_pw = ((1-coarse_label).sum()/coarse_label.sum().clamp_min(1)).clamp(1,20)
-        torch.cuda.reset_peak_memory_stats()
-        for step in range(epoch+1,epoch+steps+1):
-            n_hard = neg_count//2
-            ix = torch.cat((hard[torch.randint(len(hard),(n_hard,),device="cuda",generator=generator)],
-                            torch.randint(len(negative),(neg_count-n_hard,),device="cuda",generator=generator)))
-            opt.zero_grad(set_to_none=True)
-            with torch.autocast("cuda",enabled=False):
-                residual = model.class_capacity(torch.cat((pos_feat,neg_feat[ix])))
-                pf = pos_fine + residual[:len(self.gt),0]
-                nf = neg_fine[ix] + residual[len(self.gt):,0]
-                pi = pos_flags + residual[:len(self.gt),1:]
-                ni = neg_flags[ix] + residual[len(self.gt):,1:]
-                coarse = model.coarse_head(cache["volume"])[0,0]
-                cp = coarse.sigmoid()
-                coarse_loss = F.binary_cross_entropy_with_logits(coarse,coarse_label,pos_weight=coarse_pw)
-                coarse_loss += 1-(2*(cp*coarse_label).sum()+1)/(cp.sum()+coarse_label.sum()+1)
-                # 等权正负BCE，避免大量背景淹没真实表面。
-                fine_loss = .5*(F.softplus(-pf).mean()+F.softplus(nf).mean())
-                flag_loss = F.binary_cross_entropy_with_logits(pi,gt_flags)
-                # 背景相交标记无真实几何定义，只作为弱抑制项；两组一致。
-                flag_loss += .1*F.softplus(ni).mean()
-                # 真实三角面的软顶点覆盖 + 相交置信与存在置信一致性。
-                # 这是局部覆盖代理损失，不是严格流形/孔洞约束。
-                p = pf.sigmoid()
-                coverage = (1-p[self.geom_faces].prod(-1)).mean()
-                support = (pi.sigmoid()*(1-p[:,None])).mean()
-                support += (ni.sigmoid()*(1-nf.sigmoid()[:,None])).mean()
-                topology = coverage+support
-                loss = coarse_loss+fine_loss+flag_loss+topology_weight*topology
-            if not bool(torch.isfinite(loss)):
-                raise FloatingPointError("nonfinite classification loss")
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable,1.,error_if_nonfinite=True)
-            opt.step()
-            if step%100==0 or step==epoch+steps:
-                self.emit({"mode":mode,"arm":arm,"step":step,"loss":float(loss.detach()),
-                           "coarse_loss":float(coarse_loss.detach()),"fine_loss":float(fine_loss.detach()),
-                           "flag_loss":float(flag_loss.detach()),"coverage_loss":float(coverage.detach()),
-                           "support_loss":float(support.detach()),
-                           "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
-                           "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20})
-            if step%2000==0 or step==epoch+steps:
-                with torch.no_grad():
-                    check = model.predict_at_coords(cache,self.gt[None])["dual_offsets"]
-                    if not torch.equal(initial_offset,check):
-                        raise RuntimeError("frozen geometry changed")
-                label = f"{arm}_{step:05d}"
-                save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
-                    optimizer=opt,loss=float(loss.detach()),curr_iter=step,
-                    extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
-                                "experiment":"classification_topology_ablation","arm":arm,
-                                "feature_sampling":"trilinear","offset_fourier":True,
-                                "offset_capacity":True,"wide_hidden":256,"wide_layers":4,
-                                "class_capacity":True,"class_hidden":256,"class_layers":4,
-                                "topology_weight":topology_weight,"frozen_geometry":True,
-                                "initial_checkpoint":self.report["initial_checkpoint"],
-                                "seed":self.report["seed"],"research_only":True},
-                    save_best_only=False)
-                self.evaluate(model,label,export=True)
-        del model,opt,cache,pos_feat,neg_feat
-        torch.cuda.empty_cache()
+        evaluation = self.evaluate(model,"raw_154000",export=True)
+        center,scale = self.converter.get_condition_frame(self.sample["margin_line"].numpy())
+        from scipy.spatial import cKDTree
+        from time import perf_counter
+        for name in ("default","calibrated"):
+            choice = evaluation[name+"_mesh"].get("thresholds")
+            if not choice:
+                self.emit({"label":name,"error":"no valid autonomous prediction"})
+                continue
+            model.config = replace(self.mc,structure_threshold=choice["coarse_threshold"],
+                                   fine_threshold=choice["fine_threshold"])
+            pred = model.predict(self.condition)[0]
+            v,f = self.converter.get_mesh({"coords":pred["coords"],"center_mm":center,
+                    "scale_mm":scale,"resolution":self.mc.resolution},
+                    dual_offsets=pred["dual_offsets"],intersected_logits=pred["intersected_logits"])
+            v,f = v.cpu().numpy(),f.cpu().numpy()
+            raw_protected = self.boundary_points(v,f)
+            # 只为距离查询构造拆分代理，不把代理当作原始网格验收结果。
+            qv,qf = self.split_nonmanifold(v,f)
+            raw_proxy = SindreMesh([qv,qf])
+            candidates = [("raw",v,f),("cumesh_split",qv,qf)]
+            for method in ("basic","auto"):
+                try:
+                    repaired = SindreMesh([v,f]).fix_mesh(method=method)
+                    candidates.append((method,repaired.vertices,repaired.faces))
+                except (RuntimeError,ValueError,TypeError,AttributeError) as exc:
+                    self.emit({"label":name+"_"+method,"error":str(exc)})
+            def assess(label,rv,rf,extra):
+                rv,rf = np.asarray(rv),np.asarray(rf)
+                result = self.mesh_metrics(None,name+"_"+label,decoded=(rv,rf))
+                item = {"label":name+"_"+label,"thresholds":choice,
+                        "gt_assisted":False,"mesh":result,**extra}
+                try:
+                    protected = self.boundary_points(rv,rf)
+                    item["protected_margin_max_shift_mm"] = float(cKDTree(protected).query(raw_protected)[0].max()) if len(protected) and len(raw_protected) else None
+                    pv,pf = self.split_nonmanifold(rv,rf)
+                    candidate = SindreMesh([pv,pf])
+                    _,d1 = candidate.get_closest_point(v,method="meshlib",return_distance=True)
+                    _,d2 = raw_proxy.get_closest_point(rv,method="meshlib",return_distance=True)
+                    item["raw_shape_p95_mm"] = max(float(np.quantile(d1,.95)),float(np.quantile(d2,.95)))
+                    item["raw_shape_max_mm"] = max(float(d1.max()),float(d2.max()))
+                    # 保守门禁：只接受拓扑完整且保护颈缘与原自主曲面的候选。
+                    shift = item["protected_margin_max_shift_mm"]
+                    item["research_pass"] = bool(result.get("topology_pass",False)
+                        and result.get("off_margin_boundary_edges",1)==0
+                        and shift is not None and shift<=.03
+                        and item["raw_shape_p95_mm"]<=.03 and item["raw_shape_max_mm"]<=.20
+                        and result.get("surface_p95_mm",1)<=.10
+                        and result.get("margin_to_surface_max_mm",1)<=.25)
+                except (RuntimeError,ValueError,TypeError,AttributeError) as exc:
+                    item["preservation_error"]=str(exc)
+                    item["research_pass"]=False
+                self.emit(item)
+            for label,rv,rf in candidates:
+                assess(label,rv,rf,{})
+                if label=="raw":
+                    continue
+                for limit in self.report["hole_perimeters_mm"]:
+                    started = perf_counter()
+                    trial = label+"_fill_"+str(int(limit*10))
+                    try:
+                        fv,ff,info = self.fill_local(rv,rf,limit)
+                        assess(trial,fv,ff,{**info,"repair_seconds":perf_counter()-started})
+                    except (RuntimeError,ValueError,TypeError,AttributeError) as exc:
+                        self.emit({"label":name+"_"+trial,"error":str(exc)})
+        self.report.update(research_pass_labels=[x["label"] for x in self.report["results"] if x.get("research_pass")])
+        self.save()
 
     def run(self):
         self.save()
@@ -541,6 +563,45 @@ class SingleCaseExperiment:
             val={unique[i] for i in order[:max(1,min(len(unique)-1,round(len(unique)*.1)))]}
             if groups[index] in val:
                 raise ValueError("record no longer belongs to baseline training split")
+            # 10个训练原始病例与3个独立保留病例；按原始组去重，保留FDI覆盖。
+            train,holdout = [],[]
+            seen = set()
+            for i in sorted(originals):
+                if groups[i] in seen:
+                    continue
+                record = ds.reader[i]
+                if int(record["variant_index"])!=0:
+                    continue
+                seen.add(groups[i])
+                item = {"record_index":int(i),"source_group":int(groups[i]),"fdi":int(record["source_fdi"])}
+                (holdout if groups[i] in val else train).append(item)
+            rng = np.random.default_rng(self.report["seed"])
+            def choose(items,count,include=None):
+                first = [x for x in items if x["record_index"]==include]
+                others = [items[i] for i in rng.permutation(len(items)) if items[i]["record_index"]!=include]
+                used = {x["fdi"] for x in first}
+                for item in others:
+                    if len(first)>=count: break
+                    if item["fdi"] not in used:
+                        first.append(item)
+                        used.add(item["fdi"])
+                for item in others:
+                    if len(first)>=count: break
+                    if item not in first: first.append(item)
+                return first
+            train_cases,heldout_cases = choose(train,10,index),choose(holdout,3)
+            if len(train_cases)!=10 or len(heldout_cases)!=3:
+                raise ValueError("insufficient original case groups")
+            if set(x["source_group"] for x in train_cases)&set(x["source_group"] for x in heldout_cases):
+                raise ValueError("source group leakage")
+            manifest = {"seed":self.report["seed"],"train":train_cases,"holdout":heldout_cases,
+                        "train_groups_total":len(train),"holdout_groups_total":len(holdout),
+                        "research_only":True,"training_started":False}
+            (self.output/"multi_case_manifest.json").write_text(json.dumps(manifest,indent=2),encoding="utf-8")
+            self.emit({"event":"multi_case_manifest","train_cases":len(train_cases),"holdout_cases":len(heldout_cases),
+                       "train_fdi":sorted(set(x["fdi"] for x in train_cases)),
+                       "holdout_fdi":sorted(set(x["fdi"] for x in heldout_cases)),
+                       "group_overlap":0,"training_started":False})
             self.sample=ds[index]
             self.ref_v=np.asarray(row["target_vertices"]).copy()
             self.ref_f=np.asarray(row["target_faces"]).copy()
@@ -571,7 +632,7 @@ class SingleCaseExperiment:
                            background_shell_cells=len(self.shell_parents))
         self.save()
         for arm in self.report["arms"]:
-            self.fit("classification_all_positive_hard_negative", steps=self.report["steps"], arm=arm)
+            self.fit("repair_only", steps=0, arm=arm)
         self.report["complete"]=True
         self.save()
 
