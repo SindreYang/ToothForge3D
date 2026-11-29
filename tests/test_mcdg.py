@@ -5,7 +5,7 @@ import torch
 from torch import nn
 
 pytest.importorskip("sindre.ai.layers")
-from model import MCDGConditionEncoder
+from src.model import MCDGConditionEncoder
 
 
 class FakePointEncoder(nn.Module):
@@ -106,3 +106,43 @@ def test_masked_gt_size_cannot_leak_into_condition_encoder():
         second = model(**changed,size_known=known)
     assert torch.allclose(first["global_condition"],second["global_condition"],atol=1e-6)
     assert torch.allclose(first["effective_size"],second["effective_size"])
+
+
+def test_masked_view_and_unknown_teeth_are_valid_conditions():
+    model = get_model(FakePointEncoder()).eval()
+    inputs = get_inputs()
+    inputs["view_mask"] = torch.tensor([[False, False, True], [True, True, True]])
+    inputs["view_scale_mm"] = torch.tensor([[0., 0., 20.], [22., 22., 20.]])
+    inputs["jaw_points"] = torch.randn(2, 9, 6)
+    inputs["jaw_labels"] = torch.full((2, 9), 17, dtype=torch.long)
+    with torch.no_grad():
+        before = model(**inputs)
+        inputs["view_features"][0, :2] = 1000.
+        inputs["view_scale_mm"][0, :2] = 1000.
+        after = model(**inputs)
+    assert torch.allclose(before["global_condition"], after["global_condition"], atol=1e-6)
+    assert not before["mask"][0, :4].any()
+    assert before["mask"][0, 4:6].all()
+    assert torch.isfinite(before["global_condition"]).all()
+
+
+def test_production_model_unknown_size_end_to_end():
+    """使用实际 MCDG 与 FDG 解码头，避免仅验证 Mock 尺寸掩码。"""
+    from src.model import LightFDGModel, LightFDGConfig
+    torch.manual_seed(21)
+    model = LightFDGModel(get_model(), LightFDGConfig(
+        resolution=8, coarse_resolution=4, hidden_dim=32, base_channels=8,
+        query_hidden_dim=24, max_coarse_cells=64, max_output_cells=512,
+    )).eval()
+    batch = get_inputs()
+    coords = torch.randint(0, 8, (2, 32, 3))
+    batch["size_known"] = torch.zeros(2, dtype=torch.bool)
+    changed = dict(batch, size=batch["size"] * 10.)
+    absent = {k: v for k, v in batch.items() if k not in ("size", "size_known")}
+    with torch.no_grad():
+        a, b, c = (model(item, coords) for item in (batch, changed, absent))
+        for field in ("coarse_logits", "fine_logits", "dual_offsets", "intersected_logits", "size"):
+            assert torch.allclose(a[field], b[field], atol=1e-6, rtol=1e-6)
+            assert torch.allclose(a[field], c[field], atol=1e-6, rtol=1e-6)
+        result = model.predict(absent)
+        assert len(result) == 2
