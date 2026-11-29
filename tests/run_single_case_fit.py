@@ -32,7 +32,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 32768, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "continued_long_fit", "prior_run": "46231999845-1", "initial_checkpoint": "outputs/regression/runs/46231999845-1/continued_24000.pt", "steps": 24000, "lr": 1e-4, "sampling": "balanced_weighted", "fresh_optimizer": False, "results": []}
+                       "input_augmentation": False, "experiment": "low_lr_refinement", "prior_run": "46236121513-1", "initial_checkpoint": "outputs/regression/runs/46236121513-1/dense_48000.pt", "steps": 16000, "lr": 2e-5, "sampling": "balanced_weighted", "fresh_optimizer": False, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -200,7 +200,7 @@ class SingleCaseExperiment:
                 "fdg_target_offsets":offsets[None],"fdg_target_intersected":flags[None]}
 
     def fit(self, mode, steps=6000):
-        """继续24000步检查点及优化器，仅增加查询密度。"""
+        """继续48000步检查点及优化器，仅降低学习率。"""
         set_global_seeds(self.report["seed"])
         model = self.new_model()
         initial = self.project / self.report["initial_checkpoint"]
@@ -208,15 +208,17 @@ class SingleCaseExperiment:
             raise FileNotFoundError(initial)
         opt = torch.optim.AdamW(model.parameters(),lr=1e-4,weight_decay=.01,betas=(.9,.95))
         epoch, initial_loss, _ = load_checkpoint(str(initial), model, optimizer=opt, strict=True, map_location="cpu")
-        if epoch != 24000 or not np.isfinite(initial_loss):
-            raise ValueError(f"expected step 24000, got {epoch}, {initial_loss}")
+        if epoch != 48000 or not np.isfinite(initial_loss):
+            raise ValueError(f"expected step 48000, got {epoch}, {initial_loss}")
         self.report.update(initial_epoch=epoch, initial_loss=float(initial_loss))
-        self.evaluate(model, "dense_24000", export=True)
-        generator = torch.Generator(device="cuda").manual_seed(self.report["seed"] + 24000)
+        for group in opt.param_groups:
+            group["lr"] = self.report["lr"]
+        self.evaluate(model, "low_lr_48000", export=True)
+        generator = torch.Generator(device="cuda").manual_seed(self.report["seed"] + 48000)
         lc = FDGLossConfig(max_positive_weight=20. if mode.endswith("_weighted") else 1.)
         loss = CrownFDGLoss(lc).cuda()
         # 查询数量改变，采用独立可复现随机流，不重放旧采样。
-        self.report["query_seed"] = self.report["seed"] + 24000
+        self.report["query_seed"] = self.report["seed"] + 48000
         torch.cuda.reset_peak_memory_stats()
         for step in range(epoch+1,epoch+steps+1):
             model.train()
@@ -238,11 +240,11 @@ class SingleCaseExperiment:
                            "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
                            "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20})
             if step % 2000 == 0 or step == epoch+steps:
-                label = f"dense_{step:05d}"
+                label = f"low_lr_{step:05d}"
                 save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
                     optimizer=opt,loss=float(terms["loss"].detach()),curr_iter=step,
                     extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
-                                "loss_config":asdict(lc),"experiment":"continued_long_fit",
+                                "loss_config":asdict(lc),"experiment":"low_lr_refinement",
                                 "initial_checkpoint":self.report["initial_checkpoint"],
                                 "seed":self.report["seed"],"query_count":self.report["query_count"],
                                 "jaw_points":self.report["jaw_points"],"research_only":True},
