@@ -1,4 +1,4 @@
-"""第24轮：细体素正样本损失单因素消融。
+"""第25轮：交线正样本损失单因素消融。
 
 沿用现有 WSL2 回归入口、缓存及 SindrePy checkpoint；仅研究，不做网格修复。
 """
@@ -141,14 +141,14 @@ class MultiCaseExperiment:
         self.project,self.source,self.output = project,source,output
         self.output.mkdir(parents=True,exist_ok=True)
         self.report = {
-            "stage":"spatial_condition_ablation","experiment":"spatial_fine_recall_ablation",
+            "stage":"spatial_condition_ablation","experiment":"spatial_intersection_recall_ablation",
             "research_only":True,"complete":False,"seed":1024,
-            "initial_checkpoint":"outputs/regression/runs/46303760401-1/coarse_control_34000.pt",
-            "initial_step":34000,"steps":12000,"batch_size":1,"query_count":32768,
+            "initial_checkpoint":"outputs/regression/runs/46315926300-1/fine_recall_46000.pt",
+            "initial_step":46000,"steps":12000,"batch_size":1,"query_count":32768,
             "jaw_points":4096,"head_lr":3e-4,"backbone_lr":3e-5,"precision":"float32",
             "query_seed":155024,"augment":False,"coarse_threshold":.5,"fine_threshold":.5,
             "manifest":"outputs/regression/runs/46278601185-1/multi_case_manifest.json",
-            "arms":["fine_control","fine_recall"],"results":[]}
+            "arms":["intersection_control","intersection_recall"],"results":[]}
         self.mc = LightFDGConfig()
         self.converter = CrownFDG(FDGConfig(resolution=self.mc.resolution,padding_ratio=self.mc.padding_ratio))
 
@@ -376,10 +376,13 @@ class MultiCaseExperiment:
         coarse_weight = 20.
         coarse_loss = CrownFDGLoss._safe_bce(coarse,target,coarse_weight)+CrownFDGLoss._dice(coarse,target)
         fine = out["fine_logits"].float()
-        fine_positive = 2. if self.arm=="fine_recall" else 1.
+        fine_positive = 2.
         fine_loss = (fine_positive*F.softplus(-fine[:n]).mean()+F.softplus(fine[n:]).mean())/(fine_positive+1.)
         flags = out["intersected_logits"].float()
-        flag_loss = F.binary_cross_entropy_with_logits(flags[:n],self.flags.float())+.1*F.softplus(flags[n:]).mean()
+        truth = self.flags.float()
+        flag_positive = 2. if self.arm=="intersection_recall" else 1.
+        flag_weights = 1. + (flag_positive-1.)*truth
+        flag_loss = (F.binary_cross_entropy_with_logits(flags[:n],truth,reduction="none")*flag_weights).sum()/flag_weights.sum().clamp_min(1.)+.1*F.softplus(flags[n:]).mean()
         offsets = out["dual_offsets"][:n].float()
         offset_loss = F.smooth_l1_loss(offsets,self.offsets.float(),beta=.1)
         _,normal,_,_ = self.geometry_terms(offsets)
@@ -532,8 +535,8 @@ class MultiCaseExperiment:
                                       model,strict=True,map_location="cpu")
         if epoch!=self.report["initial_step"] or not np.isfinite(initial_loss):
             raise ValueError("wrong initial checkpoint")
-        self.emit({"event":"fine_loss_ablation","arm":self.arm,
-                   "coarse_positive_weight":20., "fine_positive_weight":2. if self.arm=="fine_recall" else 1.,
+        self.emit({"event":"intersection_loss_ablation","arm":self.arm,
+                   "coarse_positive_weight":20., "fine_positive_weight":2., "intersection_positive_weight":2. if self.arm=="intersection_recall" else 1.,
                    "strict_checkpoint":True})
         self.emit({"event":"initialization_verified","arm":self.arm,"source_step":epoch,
                    "initial_loss":float(initial_loss),"parameters":sum(p.numel() for p in model.parameters())})
@@ -580,7 +583,7 @@ class MultiCaseExperiment:
                                     "model_class":type(model).__name__,"feature_sampling":"trilinear",
                                     "offset_fourier":True,"offset_capacity":True,"class_capacity":True,
                                     "wide_hidden":256,"wide_layers":4,"class_hidden":256,"class_layers":4,
-                                    "experiment":"spatial_fine_recall_ablation","research_only":True,
+                                    "experiment":"spatial_intersection_recall_ablation","research_only":True,
                                     "arm":self.arm,"source_step":self.report["initial_step"],
                                     "initial_checkpoint":self.report["initial_checkpoint"],
                                     "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
