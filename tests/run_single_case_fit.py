@@ -32,7 +32,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 32768, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "fdg_topology_factorial_diagnosis", "prior_run": "46245105022-1", "initial_checkpoint": "outputs/regression/runs/46240969057-1/low_lr_64000.pt", "steps": 0, "training": False, "boundary_tolerance_mm": 0.3, "results": []}
+                       "input_augmentation": False, "experiment": "fdg_roundtrip_geometry_repair", "prior_run": "46247601203-1", "steps": 0, "training": False, "boundary_tolerance_mm": 0.3, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -58,14 +58,19 @@ class SingleCaseExperiment:
         return create_light_fdg_model(image_dim=self.sample["view_features"].shape[-1],
             margin_points=self.sample["margin_line"].shape[0], config=self.mc).cuda()
 
-    def mesh_metrics(self, pred, label):
-        if not pred["valid"]:
-            return {"error": "no predicted cells"}
+    def mesh_metrics(self, pred, label, *, decoded=None):
         try:
-            center, scale = self.converter.get_condition_frame(self.sample["margin_line"].numpy())
-            v, f = self.converter.get_mesh({"coords": pred["coords"], "center_mm": center,
-                "scale_mm": scale, "resolution": self.mc.resolution},
-                dual_offsets=pred["dual_offsets"], intersected_logits=pred["intersected_logits"])
+            if decoded is None:
+                if not pred["valid"]:
+                    return {"error": "no predicted cells"}
+                center, scale = self.converter.get_condition_frame(self.sample["margin_line"].numpy())
+                v, f = self.converter.get_mesh({"coords": pred["coords"], "center_mm": center,
+                    "scale_mm": scale, "resolution": self.mc.resolution},
+                    dual_offsets=pred["dual_offsets"], intersected_logits=pred["intersected_logits"])
+            else:
+                v, f = decoded
+                v = torch.as_tensor(v,device="cuda",dtype=torch.float32)
+                f = torch.as_tensor(f,device="cuda",dtype=torch.long)
             if len(v) and len(f):
                 SindreMesh([v.cpu().numpy(), f.cpu().numpy()]).save(
                     str(self.output / (label + "_diagnostic.ply")))
@@ -235,86 +240,98 @@ class SingleCaseExperiment:
 
     @torch.inference_mode()
     def diagnose(self):
-        """控制变量定位 FDG 孔洞，GT 仅供诊断，不用于自主生成。"""
-        set_global_seeds(self.report["seed"])
-        model = self.new_model()
-        initial = self.project / self.report["initial_checkpoint"]
-        if not initial.is_file():
-            raise FileNotFoundError(initial)
-        step, initial_loss, _ = load_checkpoint(str(initial), model, strict=True, map_location="cpu")
-        if step != 64000 or not np.isfinite(initial_loss):
-            raise ValueError(f"expected step 64000, got {step}, {initial_loss}")
-        self.report.update(initial_epoch=step, initial_loss=float(initial_loss))
-        model.eval()
+        """真实开放冠编解码修复实验；不修改数据库、训练标签及生产算法。"""
+        from o_voxel.convert import mesh_to_flexible_dual_grid
+        from cumesh import CuMesh
+        from time import perf_counter
+
+        margin = self.sample["margin_line"].numpy()
+        self.emit({"label":"source_quality","gt_assisted":True,
+                   "quality":self.converter.get_mesh_quality(self.ref_v,self.ref_f)})
+        center, scale = self.converter.get_condition_frame(margin)
         torch.cuda.reset_peak_memory_stats()
-        cache = model.encode(self.condition)
+        successful = []
 
-        def predict_at(coords):
-            parts = [model.predict_at_coords(cache, p[None]) for p in coords.split(8192)]
-            return {k:torch.cat([part[k][0] for part in parts]) for k in parts[0]}
-
-        def decode(label, coords, offsets, logits, *, assisted, extra=None):
-            pred = {"valid":len(coords)>0, "coords":coords,
-                    "dual_offsets":offsets, "intersected_logits":logits}
-            item = {"label":label,"gt_assisted":assisted,"input_cells":len(coords)}
-            if extra:
-                item.update(extra)
-            item["mesh"] = self.mesh_metrics(pred,label)
+        def assess(label, v, f, extra):
+            item = {"label":label,"gt_assisted":True,**extra}
+            item["mesh"] = self.mesh_metrics(None,label,decoded=(v,f))
+            m = item["mesh"]
+            # 严格拓扑门禁之外附加研究用保形约束，不作为临床验收。
+            item["research_pass"] = bool(m.get("topology_pass",False)
+                and m.get("off_margin_boundary_edges",1)==0
+                and m.get("surface_p95_mm",float("inf"))<=.10
+                and m.get("margin_to_surface_max_mm",float("inf"))<=.25)
             self.emit(item)
-            return item
+            if item["research_pass"]:
+                successful.append(label)
+            return m
 
-        true_logits = self.flags.float()*40-20
-        gt_pred = predict_at(self.gt)
-        gt_offset = gt_pred["dual_offsets"]
-        gt_logits = gt_pred["intersected_logits"]
-        decode("A_gt_roundtrip",self.gt,self.offsets,true_logits,assisted=True)
-        decode("B_gt_topology_pred_offset",self.gt,gt_offset,true_logits,assisted=True)
-        decode("C_gt_coords_offsets_pred_flags",self.gt,self.offsets,gt_logits,assisted=True)
-        decode("D_gt_coords_pred_offset_flags",self.gt,gt_offset,gt_logits,assisted=True)
+        baseline = self.converter.get_mesh({"coords":self.gt,
+            "dual_offsets":self.offsets,"intersected":self.flags,
+            "center_mm":center,"scale_mm":scale,"resolution":self.mc.resolution})
+        assess("cached_128_baseline",*baseline,{"resolution":128})
+        # 复用原生编码器，仅比较网格相位、分辨率以及边界 QEF 权重。
+        # 相位偏移单位为体素宽度，恢复时使用相同坐标框，避免坐标漂移。
+        phases = [(0,0,0),(.5,0,0),(0,.5,0),(0,0,.5),(.5,.5,0),
+                  (.5,0,.5),(0,.5,.5),(.5,.5,.5)]
+        best = None
+        for resolution in (128,192,256):
+            for phase in phases:
+                started = perf_counter()
+                shifted = center + np.asarray(phase,dtype=np.float32)*(scale/resolution)
+                label = f"r{resolution}_p"+ "".join(str(int(x*2)) for x in phase)
+                try:
+                    normalized = (self.ref_v-shifted[None])/scale
+                    if np.abs(normalized).max()>=.499:
+                        raise ValueError("shifted frame out of bounds")
+                    coords, dual, flags = mesh_to_flexible_dual_grid(
+                        torch.from_numpy(normalized).float(),
+                        torch.from_numpy(self.ref_f.astype(np.int32)),
+                        grid_size=resolution,aabb=self.converter.AABB,
+                        face_weight=self.converter.config.face_weight,
+                        boundary_weight=self.converter.config.boundary_weight,
+                        regularization_weight=self.converter.config.regularization_weight)
+                    coords = coords.int()
+                    offsets = dual.float()*resolution-coords.float()
+                    v,f = self.converter.get_mesh({"coords":coords,"dual_offsets":offsets,
+                        "intersected":flags,"center_mm":shifted,"scale_mm":scale,
+                        "resolution":resolution})
+                    m = assess(label,v,f,{"resolution":resolution,"phase_voxel":list(phase),
+                        "cells":len(coords),"encode_decode_seconds":perf_counter()-started})
+                    if "nonmanifold_edges" in m and "off_margin_boundary_edges" in m:
+                        score = (m["nonmanifold_edges"]+m["off_margin_boundary_edges"],
+                                 m.get("surface_p95_mm",float("inf")))
+                        if best is None or score < best[0]:
+                            best = (score,label,v.detach().clone(),f.detach().clone())
+                except (ValueError,RuntimeError) as exc:
+                    if isinstance(exc,torch.cuda.OutOfMemoryError):
+                        raise
+                    self.emit({"label":label,"gt_assisted":True,"error":str(exc)})
 
-        # 固定第六轮训练病例已知的校准阈值；不得当独立验证阈值。
-        # 不使用 GT 补充或选择自主预测体素。
-        model.config = replace(self.mc,structure_threshold=.1,fine_threshold=.85)
-        autonomous = model.predict(self.condition)[0]
-        if not autonomous["valid"]:
-            raise ValueError("calibrated autonomous prediction empty")
-        coords = autonomous["coords"]
-        offsets = autonomous["dual_offsets"]
-        logits = autonomous["intersected_logits"]
-        index = self.lookup[self.ids(coords)]
-        match = index >= 0
-        common_coords = coords[match]
-        common_offsets = offsets[match]
-        common_logits = logits[match]
-        common_gt_offset = self.offsets[index[match]]
-        common_gt_logits = true_logits[index[match]]
-        self.report.update(pred_cells=len(coords), true_cells=len(self.gt),
-                           shared_cells=int(match.sum()), missing_cells=len(self.gt)-int(match.sum()),
-                           false_positive_cells=int((~match).sum()))
-        self.save()
-        # 共同体素的真实连接给出漏检造成的孔洞下界；删除误报仅作为 GT 诊断。
-        decode("E_shared_gt_offset_flags",common_coords,common_gt_offset,common_gt_logits,assisted=True)
-        decode("F_shared_pred_offset_gt_flags",common_coords,common_offsets,common_gt_logits,assisted=True)
-        decode("G_shared_gt_offset_pred_flags",common_coords,common_gt_offset,common_logits,assisted=True)
-        decode("H_shared_pred_offset_flags",common_coords,common_offsets,common_logits,assisted=True)
-
-        # 真实坐标和自主坐标分别扫描相交阈值。移动 logit 等价于更改 sigmoid 阈值，
-        # 保持生产 get_mesh 实现及 0.5 默认阈值完全不变。
-        for threshold in (.2,.35,.5,.65,.75,.85,.9,.95):
-            shift = float(np.log(threshold/(1-threshold)))
-            flags = gt_logits > shift
-            truth = self.flags.bool()
-            tp = int((flags & truth).sum())
-            metrics = {"intersection_threshold":threshold,
-                       "intersection_precision_on_gt":tp/max(int(flags.sum()),1),
-                       "intersection_recall_on_gt":tp/max(int(truth.sum()),1)}
-            suffix = f"{int(threshold*100):02d}"
-            decode("oracle_flags_t"+suffix,self.gt,gt_offset,gt_logits-shift,
-                   assisted=True,extra=metrics)
-            decode("autonomous_flags_t"+suffix,coords,offsets,logits-shift,
-                   assisted=False,extra={**metrics,"coarse_threshold":.1,"fine_threshold":.85})
-        self.report.update(peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20,
-                           peak_reserved_mib=torch.cuda.max_memory_reserved()/2**20)
+        # 原始网格与低缺陷候选分别验证保形修复。不覆盖原始输出。
+        candidates = [("cached_128",*baseline)]
+        if best is not None:
+            candidates.append((best[1],best[2],best[3]))
+        for name,v,f in candidates:
+            for method in ("cumesh_split","basic","auto"):
+                label = name+"_repair_"+method
+                try:
+                    if method == "cumesh_split":
+                        native = CuMesh()
+                        native.init(v.clone().float().contiguous(),f.clone().int().contiguous())
+                        native.repair_non_manifold_edges()
+                        rv,rf = native.read()
+                    else:
+                        repaired = SindreMesh([v.cpu().numpy(),f.cpu().numpy()]).fix_mesh(method=method)
+                        rv,rf = repaired.vertices,repaired.faces
+                    assess(label,rv,rf,{"repair":method,"parent":name})
+                except (ValueError,RuntimeError,TypeError,AttributeError) as exc:
+                    if isinstance(exc,torch.cuda.OutOfMemoryError):
+                        raise
+                    self.emit({"label":label,"gt_assisted":True,"error":str(exc)})
+        self.report.update(research_pass_labels=successful,
+            peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20,
+            peak_reserved_mib=torch.cuda.max_memory_reserved()/2**20)
         self.save()
 
     def run(self):
