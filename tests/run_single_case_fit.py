@@ -1,4 +1,4 @@
-"""第21轮：条件编码响应、尺寸诊断与粗细结构瓶颈定位。
+"""第22轮：100病例空间条件融合对照实验。
 
 沿用现有 WSL2 回归入口、缓存及 SindrePy checkpoint；仅研究，不做网格修复。
 """
@@ -89,18 +89,66 @@ class WideFDGModel(LightFDGModel):
 
 
 
-class ConditionExperiment:
+class SpatialFDGModel(WideFDGModel):
+    """从同颌扫描和颈缘生成局部空间特征；视图使用条件注意力。"""
+
+    def __init__(self,condition_encoder,config):
+        super().__init__(condition_encoder,config)
+        ch = config.base_channels
+        self.spatial_geometry = nn.Sequential(
+            nn.Conv3d(9,ch,3,padding=1),nn.GroupNorm(4,ch),nn.SiLU(),
+            nn.Conv3d(ch,ch,3,padding=1),nn.GroupNorm(4,ch),nn.SiLU())
+        self.spatial_query = nn.Conv3d(ch+3,32,1)
+        self.spatial_view_projection = nn.Linear(config.hidden_dim,32)
+        self.spatial_attention = nn.MultiheadAttention(32,4,batch_first=True)
+        self.spatial_residual = nn.Sequential(
+            nn.Conv3d(ch+32,ch,3,padding=1),nn.GroupNorm(4,ch),nn.SiLU(),
+            nn.Conv3d(ch,ch,1))
+        nn.init.zeros_(self.spatial_residual[-1].weight)
+        nn.init.zeros_(self.spatial_residual[-1].bias)
+
+    def encode(self,batch):
+        # 捕获原编码器的同一次输出，避免重复运行随机PTv3。
+        captured = {}
+        def capture(module,args,result):
+            captured["condition"] = result
+        handle = self.condition_encoder.register_forward_hook(capture)
+        try:
+            cache = super().encode(batch)
+        finally:
+            handle.remove()
+        conditions = captured["condition"]
+        local = self.spatial_geometry(batch["spatial_map"])
+        vol = self.grid.expand(len(local),-1,-1,-1,-1)
+        q = self.spatial_query(F.avg_pool3d(torch.cat((local,vol),dim=1),2))
+        b,dim,x,y,z = q.shape
+        q = q.flatten(2).transpose(1,2)
+        count = self.condition_encoder.missing_view.shape[1]*self.condition_encoder.missing_view.shape[2]
+        tokens = self.spatial_view_projection(conditions["tokens"][:,:count])
+        attended,_ = self.spatial_attention(q,tokens,tokens,
+                    key_padding_mask=~conditions["mask"][:,:count],need_weights=False)
+        attended = attended.transpose(1,2).reshape(b,dim,x,y,z)
+        attended = F.interpolate(attended,size=local.shape[-3:],mode="trilinear",align_corners=False)
+        cache["volume"] = cache["volume"]+self.spatial_residual(torch.cat((local,attended),dim=1))
+        cache["coarse_logits"] = self.coarse_head(cache["volume"])[:,0]
+        return cache
+
+
+class MultiCaseExperiment:
     """训练和保留验证按原始病例组隔离；所有数据、权重、网格保存在本机。"""
 
     def __init__(self,project,source,output):
         self.project,self.source,self.output = project,source,output
         self.output.mkdir(parents=True,exist_ok=True)
-        self.report = {"stage":"condition_diagnostics","experiment":"condition_response",
-            "research_only":True,"complete":False,"seed":1024,"steps":0,
-            "prior_run":"46278601185-1",
+        self.report = {
+            "stage":"spatial_condition_ablation","experiment":"spatial_condition_100_cases",
+            "research_only":True,"complete":False,"seed":1024,
+            "initial_checkpoint":"outputs/regression/runs/46278601185-1/joint_2000.pt",
+            "initial_step":2000,"steps":12000,"batch_size":1,"query_count":32768,
+            "jaw_points":4096,"head_lr":3e-4,"backbone_lr":3e-5,"precision":"float32",
+            "query_seed":155024,"augment":False,"coarse_threshold":.5,"fine_threshold":.5,
             "manifest":"outputs/regression/runs/46278601185-1/multi_case_manifest.json",
-            "checkpoints":[2000,26000,36000],"train_sample_count":10,
-            "query_count":32768,"jaw_points":4096,"threshold":.5,"results":[]}
+            "arms":["global_control","spatial_fusion"],"results":[]}
         self.mc = LightFDGConfig()
         self.converter = CrownFDG(FDGConfig(resolution=self.mc.resolution,padding_ratio=self.mc.padding_ratio))
 
@@ -123,8 +171,296 @@ class ConditionExperiment:
     def coords(self, ids, r):
         return torch.stack((ids//(r*r), ids//r % r, ids % r), dim=-1)
 
-    def load_cases(self):
-        """抽取原10训练组和全部原验证组；新增验证组不参与此前联合训练。"""
+    def mesh_metrics(self, pred, label, *, decoded=None):
+        try:
+            if decoded is None:
+                if not pred["valid"]:
+                    return {"error":"no predicted cells"}
+                center,scale = self.converter.get_condition_frame(self.sample["margin_line"].numpy())
+                v,f = self.converter.get_mesh({"coords":pred["coords"],"center_mm":center,
+                    "scale_mm":scale,"resolution":self.mc.resolution},
+                    dual_offsets=pred["dual_offsets"],intersected_logits=pred["intersected_logits"])
+            else:
+                v,f = decoded
+                v = torch.as_tensor(v,device="cuda",dtype=torch.float32)
+                f = torch.as_tensor(f,device="cuda",dtype=torch.long)
+            if len(v) and len(f):
+                SindreMesh([v.cpu().numpy(), f.cpu().numpy()]).save(
+                    str(self.output / (label + "_diagnostic.ply")))
+            result = {"vertices": len(v), "faces": len(f)}
+            if len(f):
+                edges = torch.cat((f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]))
+                edges,count = torch.unique(edges.sort(dim=1).values,dim=0,return_counts=True)
+                boundary = edges[count==1]
+                if len(boundary):
+                    endpoints = v[boundary]
+                    points = torch.cat((endpoints[:,0],endpoints[:,1],endpoints.mean(1)))
+                    margin = self.batch["margin_line"][0].float()
+                    direction = margin.roll(-1,0)-margin
+                    norm = direction.square().sum(-1).clamp_min(1e-12)
+                    dist = []
+                    for part in points.split(512):
+                        d = part[:,None]-margin[None]
+                        t = ((d*direction[None]).sum(-1)/norm[None]).clamp(0,1)
+                        dist.append((d-t[...,None]*direction[None]).square().sum(-1).amin(1).sqrt())
+                    distance = torch.cat(dist).reshape(3,-1).amax(0)
+                    result["off_margin_boundary_edges"] = int((distance>.3).sum())
+                else:
+                    result["off_margin_boundary_edges"] = 0
+            try:
+                result.update(self.converter.get_roundtrip_geometry(
+                    self.ref_v, self.ref_f, self.sample["margin_line"].numpy(), v, f))
+            except (ValueError, RuntimeError) as exc:
+                result["geometry_error"] = str(exc)
+            return result
+        except (ValueError, RuntimeError) as exc:
+            if isinstance(exc, torch.cuda.OutOfMemoryError):
+                raise
+            return {"error": str(exc)}
+
+    def prepare_geometry(self):
+        """真实 FDG 固定三角拓扑；验证顶点索引与体素坐标的对应，不假定排序。"""
+        center,scale = self.converter.get_condition_frame(self.sample["margin_line"].numpy())
+        frame = {"coords":self.gt,"dual_offsets":self.offsets,"intersected":self.flags,
+                 "center_mm":center,"scale_mm":scale,"resolution":self.mc.resolution}
+        vertices,faces = self.converter.get_mesh(frame)
+        expected = ((self.gt.float()+self.offsets.float())/self.mc.resolution-.5)*scale
+        expected += torch.as_tensor(center,device=expected.device,dtype=expected.dtype)
+        # 原生解码仅保留有面片引用的顶点；用实际坐标映射并验证，而非盲目索引。
+        if len(vertices)==len(expected) and torch.allclose(vertices,expected,atol=1e-4,rtol=0):
+            mapping = torch.arange(len(expected),device=expected.device)
+        else:
+            from scipy.spatial import cKDTree
+            distance,index = cKDTree(expected.cpu().numpy()).query(vertices.cpu().numpy(),k=1)
+            if float(distance.max())>1e-4 or len(np.unique(index))!=len(index):
+                raise ValueError("FDG vertex mapping ambiguous; refusing geometric supervision")
+            mapping = torch.as_tensor(index,device=expected.device,dtype=torch.long)
+        faces = mapping[faces.long()]
+        pos = self.gt.float()+self.offsets.float()
+        tri = pos[faces]
+        cross = torch.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0],dim=-1)
+        valid = cross.norm(dim=-1)>1e-6
+        self.geom_faces = faces[valid]
+        self.geom_normals = F.normalize(cross[valid],dim=-1,eps=1e-8)
+        if not len(self.geom_faces):
+            raise ValueError("no nondegenerate reference FDG triangles")
+        edges = torch.cat((self.geom_faces[:,[0,1]],self.geom_faces[:,[1,2]],self.geom_faces[:,[2,0]]))
+        self.geom_edges = torch.unique(edges.sort(dim=1).values,dim=0)
+        a,b = self.geom_edges.T
+        self.geom_edge_vectors = pos[b]-pos[a]
+        self.report.update(geometry_faces=len(self.geom_faces),geometry_edges=len(self.geom_edges),
+                           excluded_degenerate_faces=int((~valid).sum()),
+                           geometry_reference="true_fdg_fixed_faces")
+        self.save()
+
+    def geometry_terms(self, offsets):
+        """差分监督保留真实边向量，法线监督保持真实局部方向；不做无条件平滑。"""
+        pos = self.gt.float()+offsets.float()
+        a,b = self.geom_edges.T
+        edge = F.smooth_l1_loss(pos[b]-pos[a],self.geom_edge_vectors,beta=.1)
+        tri = pos[self.geom_faces]
+        cross = torch.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0],dim=-1)
+        normals = F.normalize(cross,dim=-1,eps=1e-6)
+        dot = (normals*self.geom_normals).sum(-1).clamp(-1,1)
+        normal = (1-dot).mean()
+        return edge,normal,dot,cross.norm(dim=-1)
+
+
+    @torch.no_grad()
+    def make_spatial_map(self,sample):
+        """颈缘近邻向量/距离、扫描密度/法线、扫描可用标记；无GT输入。"""
+        c = self.mc.coarse_resolution
+        margin = sample["margin_line"].cuda().float()
+        center,scale = self.converter.get_condition_frame(sample["margin_line"].numpy())
+        center = torch.as_tensor(center,device="cuda",dtype=torch.float32)
+        axis = (torch.arange(c,device="cuda",dtype=torch.float32)+.5)/c-.5
+        xyz = torch.cartesian_prod(axis,axis,axis)*scale+center
+        dist,nearest = torch.cdist(xyz,margin).min(dim=1)
+        margin_feature = torch.cat(((margin[nearest]-xyz)/10.,dist[:,None]/10.),dim=1)
+        count = torch.zeros(c**3,device="cuda")
+        normals = torch.zeros(c**3,3,device="cuda")
+        present = bool(sample["jaw_present"])
+        if present:
+            points = sample["jaw_points"].cuda().float()
+            index = torch.floor(((points[:,:3]-center)/scale+.5)*c).long()
+            valid = ((index>=0)&(index<c)).all(dim=1)
+            index = index[valid]
+            ids = index[:,0]*c*c+index[:,1]*c+index[:,2]
+            count.index_add_(0,ids,torch.ones(len(ids),device="cuda"))
+            normals.index_add_(0,ids,points[valid,3:6])
+        density = F.avg_pool3d(count.reshape(1,1,c,c,c),3,1,1)*27.
+        summed = F.avg_pool3d(normals.T.reshape(1,3,c,c,c),3,1,1)*27.
+        feature = torch.cat((margin_feature.T.reshape(1,4,c,c,c),
+                            torch.log1p(density),summed/density.clamp_min(1.),
+                            torch.full_like(density,float(present))),dim=1)
+        if not bool(torch.isfinite(feature).all()):
+            raise ValueError("invalid local spatial map")
+        return feature.cpu(),int(count.sum().item()),present
+
+    def activate(self,case):
+        self.sample,self.ref_v,self.ref_f = case["sample"],case["vertices"],case["faces"]
+        cpu = FDGDataset.collate([self.sample])
+        self.batch = {k:(v if isinstance(v,list) or k in ("fdg_center_mm","fdg_scale_mm") else v.cuda())
+                      for k,v in cpu.items()}
+        self.batch["size_known"].fill_(False)
+        keys = ("view_features","jaw","target_position","margin_line","jaw_points","jaw_labels",
+                "jaw_present","view_mask","view_scale_mm","size","size_known")
+        self.condition = {k:self.batch[k] for k in keys}
+        self.condition["size"] = torch.zeros_like(self.condition["size"])
+        self.condition["spatial_map"] = case["spatial_map"].cuda()
+        self.gt = self.sample["fdg_coords"].cuda()
+        self.offsets = self.sample["fdg_offsets"].cuda()
+        self.flags = self.sample["fdg_intersected"].cuda()
+        self.lookup = torch.full((self.mc.resolution**3,),-1,dtype=torch.long,device="cuda")
+        self.lookup[self.ids(self.gt)] = torch.arange(len(self.gt),device="cuda")
+        if "geometry" in case:
+            (self.geom_faces,self.geom_normals,self.geom_edges,self.geom_edge_vectors,
+             self.negative_pool) = (v.cuda() for v in case["geometry"])
+
+    def prepare_case(self,case):
+        self.activate(case)
+        self.prepare_geometry()
+        r,c = self.mc.resolution,self.mc.coarse_resolution
+        stride = r//c
+        coarse = self.batch["coarse_target"][0].bool()
+        parent_mask = F.max_pool3d(coarse.float()[None,None],3,1,1)[0,0]>0
+        parents = torch.nonzero(parent_mask)
+        children = torch.cartesian_prod(*(torch.arange(stride,device="cuda"),)*3)
+        coords = (parents[:,None]*stride+children[None]).reshape(-1,3)
+        negatives = coords[self.lookup[self.ids(coords)]<0]
+        if not len(negatives):
+            raise ValueError("empty local background")
+        case["geometry"] = tuple(v.cpu() for v in (self.geom_faces,self.geom_normals,self.geom_edges,
+                            self.geom_edge_vectors,negatives))
+
+    def query(self,model,cache,generator):
+        # 全真实活跃体素 + 当前模型的局部难负例及全局随机背景；训练专用。
+        need = max(1024,self.report["query_count"]-len(self.gt))
+        local_count = need*3//4
+        uniform_count = need-local_count
+        pool = self.negative_pool
+        with torch.no_grad():
+            local = pool[torch.randint(len(pool),(local_count*2,),device="cuda",generator=generator)]
+            scores = torch.cat([model.predict_at_coords(cache,p[None])["fine_logits"][0]
+                                for p in local.split(8192)])
+            hard_count = local_count//2
+            hard = local[torch.topk(scores,hard_count).indices]
+            random = local[torch.randint(len(local),(local_count-hard_count,),device="cuda",generator=generator)]
+            # 全局背景的一半来自预测高分粗格，以覆盖远端误报。
+            c,r = self.mc.coarse_resolution,self.mc.resolution
+            stride = r//c
+            parent_ids = torch.topk(cache["coarse_logits"][0].flatten(),min(512,c**3)).indices
+            parents = self.coords(parent_ids,c)
+            negatives = []
+            remaining = uniform_count
+            while remaining:
+                p = parents[torch.randint(len(parents),(remaining,),device="cuda",generator=generator)]
+                near = p*stride+torch.randint(stride,p.shape,device="cuda",generator=generator)
+                uniform = torch.randint(r,(remaining,3),device="cuda",generator=generator)
+                cand = torch.cat((near,uniform))
+                cand = cand[self.lookup[self.ids(cand)]<0][:remaining]
+                negatives.append(cand)
+                remaining -= len(cand)
+            query = torch.cat((self.gt,hard,random,*negatives))
+        return query
+
+    def loss(self,model,generator):
+        cache = model.encode(self.condition)
+        coords = self.query(model,cache,generator)
+        # 分块调用限制单次前向峰值；训练时梯度仍回到主干。
+        chunks = [model.predict_at_coords(cache,p[None]) for p in coords.split(8192)]
+        out = {k:torch.cat([part[k][0] for part in chunks],0) for k in chunks[0]}
+        n = len(self.gt)
+        coarse = cache["coarse_logits"].float()
+        target = self.batch["coarse_target"].float()
+        coarse_loss = CrownFDGLoss._safe_bce(coarse,target,20.)+CrownFDGLoss._dice(coarse,target)
+        fine = out["fine_logits"].float()
+        fine_loss = .5*(F.softplus(-fine[:n]).mean()+F.softplus(fine[n:]).mean())
+        flags = out["intersected_logits"].float()
+        flag_loss = F.binary_cross_entropy_with_logits(flags[:n],self.flags.float())+.1*F.softplus(flags[n:]).mean()
+        offsets = out["dual_offsets"][:n].float()
+        offset_loss = F.smooth_l1_loss(offsets,self.offsets.float(),beta=.1)
+        _,normal,_,_ = self.geometry_terms(offsets)
+        size_prior = F.smooth_l1_loss(cache["predicted_size"].float(),self.batch["size"].float(),beta=.2)
+        total = coarse_loss+fine_loss+flag_loss+offset_loss+.1*normal+.4*size_prior
+        return total,{"coarse":coarse_loss,"fine":fine_loss,"intersection":flag_loss,
+                      "offset":offset_loss,"normal":normal,"size_prior":size_prior,
+                      "offset_mae":(offsets-self.offsets).abs().mean()}
+
+    @torch.no_grad()
+    def evaluate_case(self,model,case,step):
+        self.activate(case)
+        tag = f"{self.arm}_{case['split']}_{case['slot']:02d}_{step}"
+        if step==self.report["initial_step"]:
+            SindreMesh([self.ref_v,self.ref_f]).save(str(self.output/(f"{case['split']}_{case['slot']:02d}_reference.ply")))
+        # 预测使用固定0.5阈值；不使用真实坐标、标签或尺寸决定输出。
+        item = {"label":tag,"arm":self.arm,"split":case["split"],"slot":case["slot"],"fdi":case["fdi"],"step":step,
+                "coarse_threshold":.5,"fine_threshold":.5,"gt_cells":len(self.gt)}
+        cache = model.encode(self.condition)
+        coarse = cache["coarse_logits"][0]>=0
+        gt_coarse = self.batch["coarse_target"][0].bool()
+        item["coarse_recall"] = float((coarse & gt_coarse).sum()/gt_coarse.sum().clamp_min(1))
+        parts = [model.predict_at_coords(cache,p[None]) for p in self.gt.split(8192)]
+        offset = torch.cat([p["dual_offsets"][0] for p in parts])
+        flags = torch.cat([p["intersected_logits"][0] for p in parts])>=0
+        truth = self.flags.bool()
+        tp = int((flags&truth).sum())
+        item.update(offset_mae_voxel=float((offset-self.offsets).abs().mean()),
+                    offset_saturation=float(((offset<-.45)|(offset>1.45)).float().mean()),
+                    gt_cell_fine_recall=float(torch.cat([p["fine_logits"][0] for p in parts]).ge(0).float().mean()),
+                    intersection_precision_on_gt=tp/max(int(flags.sum()),1),
+                    intersection_recall_on_gt=tp/max(int(truth.sum()),1))
+        try:
+            pred = model.predict(self.condition)[0]
+            count = len(pred["coords"])
+            hits = int((self.lookup[self.ids(pred["coords"])]>=0).sum()) if count else 0
+            item.update(pred_cells=count,iou=hits/max(len(self.gt)+count-hits,1),
+                        precision=hits/max(count,1),recall=hits/len(self.gt))
+            item["mesh"] = self.mesh_metrics(pred,tag)
+        except (ValueError,RuntimeError) as exc:
+            if isinstance(exc,torch.cuda.OutOfMemoryError):
+                raise
+            item["prediction_error"] = str(exc)
+            item["iou"] = 0.
+        self.emit(item)
+        return item
+
+    @torch.no_grad()
+    def evaluate_all(self,model,cases,step):
+        model.eval()
+        rows = []
+        for case in cases:
+            with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                torch.manual_seed(self.report["seed"]+case["slot"])
+                rows.append(self.evaluate_case(model,case,step))
+        for split in ("train","holdout","extra_holdout"):
+            selected = [x for x in rows if x["split"]==split]
+            if not selected:
+                continue
+            mesh = [x["mesh"] for x in selected if "surface_p95_mm" in x.get("mesh",{})]
+            self.emit({"event":"split_summary","arm":self.arm,"split":split,"step":step,"cases":len(selected),
+                       "mean_iou":float(np.mean([x.get("iou",0.) for x in selected])),
+                       "mean_offset_mae_voxel":float(np.mean([x["offset_mae_voxel"] for x in selected])),
+                       "mean_coarse_recall":float(np.mean([x["coarse_recall"] for x in selected])),
+                       "mean_gt_cell_fine_recall":float(np.mean([x["gt_cell_fine_recall"] for x in selected])),
+                       "mean_offset_saturation":float(np.mean([x["offset_saturation"] for x in selected])),
+                       "mean_intersection_precision_on_gt":float(np.mean([x["intersection_precision_on_gt"] for x in selected])),
+                       "mean_intersection_recall_on_gt":float(np.mean([x["intersection_recall_on_gt"] for x in selected])),
+                       "decoded_cases":len(mesh),"topology_pass_count":sum(bool(x.get("topology_pass")) for x in mesh),
+                       "decoded_mean_surface_p95_mm":float(np.mean([x["surface_p95_mm"] for x in mesh])) if mesh else None,
+                       "prediction_failures":len(selected)-len(mesh)})
+        model.train()
+
+    def run(self):
+        set_global_seeds(self.report["seed"])
+        free,total = torch.cuda.mem_get_info()
+        budget = max(0,free-max(512*2**20,int(.05*total)))
+        if budget<2**30:
+            raise RuntimeError("GPU budget too low")
+        torch.cuda.set_per_process_memory_fraction(budget/total,device=0)
+        self.report.update(gpu=torch.cuda.get_device_name(0),gpu_free_mib=free/2**20,
+                           gpu_total_mib=total/2**20,allocator_budget_mib=budget/2**20)
+        torch.backends.cudnn.benchmark=False
         gate = ModelRegression(self.project,self.source,self.output)
         originals = set(gate.check_data())
         manifest = json.loads((self.project/self.report["manifest"]).read_text())
@@ -138,243 +474,146 @@ class ConditionExperiment:
             order = torch.randperm(len(unique),generator=torch.Generator().manual_seed(1024)).tolist()
             val = {unique[i] for i in order[:max(1,min(len(unique)-1,round(len(unique)*.1)))]}
             training_groups = {x["source_group"] for x in manifest["train"]}
-            if len(training_groups)!=100 or training_groups & val:
-                raise ValueError("training group leakage or invalid manifest")
+            if len(training_groups)!=100 or training_groups & val or len(manifest["holdout"])!=3:
+                raise ValueError("invalid round 20 manifest")
             seen = set()
             def add(idx,split):
                 row = ds.reader[idx]
                 group = groups[idx]
                 if idx not in originals or group in seen or int(row["variant_index"])!=0:
-                    raise ValueError("invalid or duplicate diagnostic case")
+                    raise ValueError("duplicate or invalid source group")
                 if (group in val)!=(split!="train"):
-                    raise ValueError("diagnostic split mismatch")
+                    raise ValueError("group split mismatch")
                 seen.add(group)
-                cases.append({"sample":ds[idx],"split":split,"slot":len(cases),
-                              "fdi":int(row["source_fdi"])})
-            for x in manifest["train"][:10]:
-                add(int(x["record_index"]),"train")
-            for x in manifest["holdout"]:
-                add(int(x["record_index"]),"holdout")
+                cases.append({"split":split,"slot":len(cases),"fdi":int(row["source_fdi"]),
+                              "sample":ds[idx],"vertices":np.asarray(row["target_vertices"]).copy(),
+                              "faces":np.asarray(row["target_faces"]).copy()})
+            for split in ("train","holdout"):
+                for entry in manifest[split]:
+                    idx = int(entry["record_index"])
+                    if groups[idx]!=entry["source_group"] or int(ds.reader[idx]["source_fdi"])!=entry["fdi"]:
+                        raise ValueError("manifest mismatch")
+                    add(idx,split)
             for idx in sorted(originals):
                 if groups[idx] in val and groups[idx] not in seen and int(ds.reader[idx]["variant_index"])==0:
                     add(idx,"extra_holdout")
         finally:
             ds.close()
-        self.emit({"event":"diagnostic_cases","train":sum(x["split"]=="train" for x in cases),
-                   "holdout":sum(x["split"]=="holdout" for x in cases),
-                   "extra_holdout":sum(x["split"]=="extra_holdout" for x in cases),
-                   "training_group_overlap":0})
-        return cases
+        train = [x for x in cases if x["split"]=="train"]
+        held = [x for x in cases if x["split"]!="train"]
+        if len(train)!=100 or len(held)!=13:
+            raise ValueError("expected 100 training and 13 held-out original groups")
+        scans = []
+        for case in cases:
+            case["spatial_map"],inside,present = self.make_spatial_map(case["sample"])
+            scans.append((inside,present))
+        for case in train:
+            self.prepare_case(case)
+        self.emit({"event":"manifest_verified","train_cases":len(train),"holdout_cases":len(held),
+                   "group_overlap":0,"scan_present_cases":sum(p for n,p in scans),
+                   "scan_nonempty_in_frame":sum(n>0 for n,p in scans),
+                   "mean_scan_points_in_frame":float(np.mean([n for n,p in scans]))})
+        for arm in self.report["arms"]:
+            self.arm = arm
+            self.fit_arm(cases,train)
+        self.report["complete"] = True
+        self.save()
 
-    def inputs(self,case):
-        s = case["sample"]
-        keys = ("view_features","jaw","target_position","margin_line","jaw_points","jaw_labels",
-                "jaw_present","view_mask","view_scale_mm","size","size_known")
-        out = {k:s[k][None].cuda() for k in keys}
-        out["size"] = torch.zeros_like(out["size"])
-        out["size_known"] = torch.zeros_like(out["size_known"],dtype=torch.bool)
-        return out
-
-    def build_cache(self,model,cond,scale,*,override_size=None,encoded=None):
-        """保持原病例FDG规范空间不变，允许复用同一次条件编码以验证空间前向。"""
-        if encoded is None:
-            encoded = model.condition_encoder(**cond)
-        g = encoded["global_condition"]
-        size = encoded["effective_size"].float() if override_size is None else override_size.float()
-        vol = model.grid.expand(len(g),-1,-1,-1,-1)
-        relative = vol*(scale[:,None,None,None,None]*.5)/size[:,:,None,None,None].clamp_min(1e-3)
-        volume = model.grid_stem(torch.cat((vol,relative),dim=1))
-        gamma,beta = model.film(g).chunk(2,dim=-1)
-        volume = volume*(1+.1*torch.tanh(gamma)[...,None,None,None])+beta[...,None,None,None]
-        volume = volume+model.backbone(volume)
-        return {"volume":volume,"global":g,"size":size,"scale_mm":scale,
-                "coarse_logits":model.coarse_head(volume)[:,0],
-                "predicted_size":encoded["predicted_size"]}
-
-    def evaluate(self,model,cache,case,base=None):
-        """覆盖全部预测粗父格及真实父格，分别报告自主指标与GT辅助诊断。"""
-        sample = case["sample"]
-        gt = sample["fdg_coords"].cuda()
-        offsets = sample["fdg_offsets"].cuda()
-        flags = sample["fdg_intersected"].cuda().bool()
-        r,c = self.mc.resolution,self.mc.coarse_resolution
-        stride = r//c
-        coarse_gt = sample["coarse_target"].cuda().bool().flatten()
-        coarse = cache["coarse_logits"][0].sigmoid().flatten()>=.5
-        lookup = torch.zeros(r**3,dtype=torch.bool,device="cuda")
-        lookup[self.ids(gt)] = True
-        union = torch.where(coarse | coarse_gt)[0]
-        children = torch.cartesian_prod(*(torch.arange(stride,device="cuda"),)*3)
-        # 自主预测无容量截断，仅计数；真实父格分支用于定位瓶颈，不用于自主生成。
-        n=hit=oracle_n=oracle_hit=0
-        for ids in union.split(128):
-            coords = (self.coords(ids,c)[:,None]*stride+children[None]).reshape(-1,3)
-            pred = model.predict_at_coords(cache,coords[None])["fine_logits"][0]>=0
-            true = lookup[self.ids(coords)]
-            auto = pred & coarse[ids].repeat_interleave(len(children))
-            oracle = pred & coarse_gt[ids].repeat_interleave(len(children))
-            n += int(auto.sum())
-            hit += int((auto&true).sum())
-            oracle_n += int(oracle.sum())
-            oracle_hit += int((oracle&true).sum())
-        parts = [model.predict_at_coords(cache,p[None]) for p in gt.split(8192)]
-        geo = torch.cat([p["dual_offsets"][0] for p in parts])
-        logits = torch.cat([p["fine_logits"][0] for p in parts])
-        intersected = torch.cat([p["intersected_logits"][0] for p in parts])>=0
-        tp = int((intersected&flags).sum())
-        nc,tc,ic = int(coarse.sum()),int(coarse_gt.sum()),int((coarse&coarse_gt).sum())
-        row = {"coarse_iou":ic/max(nc+tc-ic,1),"coarse_recall":ic/max(tc,1),
-               "coarse_precision":ic/max(nc,1),
-               "coarse_cells":nc,"pred_cells":n,"gt_cells":len(gt),
-               "autonomous_iou_unbounded":hit/max(n+len(gt)-hit,1),
-               "autonomous_recall":hit/len(gt),"autonomous_precision":hit/max(n,1),
-               "within_capacity":0<nc<=self.mc.max_coarse_cells and 0<n<=self.mc.max_output_cells,
-               "gt_parent_fine_iou":oracle_hit/max(oracle_n+len(gt)-oracle_hit,1),
-               "gt_parent_fine_recall":oracle_hit/len(gt),
-               "gt_cell_fine_recall":float((logits>=0).float().mean()),
-               "offset_mae_on_gt":float((geo-offsets).abs().mean()),
-               "offset_saturation":float(((geo<-.45)|(geo>1.45)).float().mean()),
-               "intersection_precision_on_gt":tp/max(int(intersected.sum()),1),
-               "intersection_recall_on_gt":tp/max(int(flags.sum()),1),
-               "size_mae_mm":float((cache["predicted_size"][0]-sample["size"].cuda()).abs().mean()),
-               "effective_size_mae_mm":float((cache["size"][0]-sample["size"].cuda()).abs().mean())}
-        if base is not None:
-            row["global_cosine"] = float(F.cosine_similarity(cache["global"],base["global"]).mean())
-            row["global_delta_rms"] = float((cache["global"]-base["global"]).square().mean().sqrt())
-            row["volume_delta_rms"] = float((cache["volume"]-base["volume"]).square().mean().sqrt())
-            row["coarse_prob_delta_mean"] = float((cache["coarse_logits"].sigmoid()-base["coarse_logits"].sigmoid()).abs().mean())
-            row["coarse_mask_iou_with_baseline"] = float((coarse & (base["coarse_logits"][0].flatten()>=0)).sum()/ (coarse | (base["coarse_logits"][0].flatten()>=0)).sum().clamp_min(1))
-            ref = torch.cat([model.predict_at_coords(base,p[None])["dual_offsets"][0] for p in gt.split(8192)])
-            row["offset_delta_on_gt"] = float((geo-ref).abs().mean())
-        return row
-
-    def variants(self,cond,donor,case):
-        """真实输入之外的干预只作诊断，不计作自主正常输入表现。"""
-        view_keys = ("view_features","view_mask","view_scale_mm")
-        jaw_keys = ("jaw_points","jaw_labels","jaw_present")
-        def swap(keys):
-            return {**cond,**{k:donor[k] for k in keys}}
-        yield "swap_view",swap(view_keys),None
-        yield "zero_view_features",{**cond,"view_features":torch.zeros_like(cond["view_features"])},None
-        yield "swap_margin_fixed_frame",swap(("margin_line",)),None
-        yield "no_jaw",{**cond,"jaw_present":torch.zeros_like(cond["jaw_present"],dtype=torch.bool)},None
-        yield "swap_jaw",swap(jaw_keys),None
-        yield "swap_fdi_same_jaw",swap(("target_position",)),None
-        gt_size = case["sample"]["size"][None].cuda()
-        yield "oracle_size_spatial_only",cond,gt_size
-        yield "oracle_size_explicit",{**cond,"size":gt_size,"size_known":torch.ones_like(cond["size_known"],dtype=torch.bool)},None
-
-    @torch.no_grad()
-    def run(self):
+    def fit_arm(self,cases,train):
         set_global_seeds(self.report["seed"])
-        free,total = torch.cuda.mem_get_info()
-        budget = max(0,free-max(512*2**20,int(.05*total)))
-        if budget<2**30:
-            raise RuntimeError("GPU budget too low")
-        torch.cuda.set_per_process_memory_fraction(budget/total,device=0)
-        self.report.update(gpu=torch.cuda.get_device_name(0),allocator_budget_mib=budget/2**20)
-        cases = self.load_cases()
-        sample = cases[0]["sample"]
+        sample = train[0]["sample"]
         base = create_light_fdg_model(image_dim=sample["view_features"].shape[-1],
-                    margin_points=sample["margin_line"].shape[0],config=self.mc)
-        model = WideFDGModel(base.condition_encoder,self.mc).cuda()
+                   margin_points=sample["margin_line"].shape[0],config=self.mc)
+        control = WideFDGModel(base.condition_encoder,self.mc).cuda()
         del base
-        model.eval()
+        epoch,initial_loss,_ = load_checkpoint(str(self.project/self.report["initial_checkpoint"]),
+                                      control,strict=True,map_location="cpu")
+        if epoch!=self.report["initial_step"] or not np.isfinite(initial_loss):
+            raise ValueError("wrong initial checkpoint")
+        model = control
+        if self.arm=="spatial_fusion":
+            model = SpatialFDGModel(control.condition_encoder,self.mc).cuda()
+            missing,unexpected = model.load_state_dict(control.state_dict(),strict=False)
+            expected = {k for k in model.state_dict() if k.startswith("spatial_")}
+            if set(missing)!=expected or unexpected:
+                raise RuntimeError("unexpected spatial model state mismatch")
+            self.activate(train[0])
+            control.eval()
+            model.eval()
+            with torch.no_grad(),torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                torch.manual_seed(self.report["seed"])
+                before = control.encode(self.condition)
+                torch.manual_seed(self.report["seed"])
+                after = model.encode(self.condition)
+                if not torch.allclose(before["coarse_logits"],after["coarse_logits"],atol=1e-4,rtol=1e-4):
+                    raise RuntimeError("spatial branch must preserve initial prediction")
+                for key in ("fine_logits","dual_offsets","intersected_logits"):
+                    a = control.predict_at_coords(before,self.gt[:2048][None])[key]
+                    b = model.predict_at_coords(after,self.gt[:2048][None])[key]
+                    if not torch.allclose(a,b,atol=1e-4,rtol=1e-4):
+                        raise RuntimeError("spatial branch must preserve initial fine prediction")
+            del before,after,a,b,control
+            self.emit({"event":"spatial_initial_equivalence","arm":self.arm,"pass":True,
+                       "new_parameter_tensors":len(missing)})
+        else:
+            del control
+        self.emit({"event":"initialization_verified","arm":self.arm,"source_step":epoch,
+                   "initial_loss":float(initial_loss),"parameters":sum(p.numel() for p in model.parameters())})
+        set_global_seeds(self.report["seed"])
+        heads,backbone = [],[]
+        for name,p in model.named_parameters():
+            (heads if name.startswith(("offset_fourier.","offset_capacity.","class_capacity.","coarse_head.","local_head.","spatial_")) else backbone).append(p)
+        opt = torch.optim.AdamW([{"params":backbone,"lr":self.report["backbone_lr"]},
+                                 {"params":heads,"lr":self.report["head_lr"]}],weight_decay=.01,betas=(.9,.95))
+        generator = torch.Generator(device="cuda").manual_seed(self.report["query_seed"])
+        rng = np.random.default_rng(self.report["seed"])
+        self.report.update(initial_loss=float(initial_loss),model_parameters=sum(p.numel() for p in model.parameters()),
+                           trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
+        monitor = train[:10]+[x for x in cases if x["split"]!="train"]
+        self.evaluate_all(model,monitor,epoch)
         torch.cuda.reset_peak_memory_stats()
         started = perf_counter()
-        for step in self.report["checkpoints"]:
-            path = self.project/"outputs/regression/runs"/self.report["prior_run"]/f"joint_{step}.pt"
-            epoch,loss,_ = load_checkpoint(str(path),model,strict=True,map_location="cpu")
-            if epoch!=step or not np.isfinite(loss):
-                raise ValueError("wrong checkpoint")
-            rows = []
-            globals_by_split = {}
-            for case in cases:
-                cond = self.inputs(case)
-                # donor from same arch, different FDI; never use target geometry as input.
-                donor_case = next((x for x in cases if x["fdi"]!=case["fdi"]
-                    and int(x["sample"]["jaw"])==int(case["sample"]["jaw"])
-                    and int(x["sample"]["target_position"])!=int(case["sample"]["target_position"])),None)
-                if donor_case is None:
-                    raise ValueError("no same-jaw donor")
-                donor = self.inputs(donor_case)
-                # PTv3 在 eval 时仍可能 shuffle_orders，不能用两次独立编码校验空间公式。
-                # 捕获原生 encode() 实际使用的条件输出；所有干预使用同一随机种子。
-                case_seed = self.report["seed"] + case["slot"]
-                def reset_seed():
-                    torch.random.default_generator.manual_seed(case_seed)
-                    torch.cuda.manual_seed(case_seed)
-                capture = {}
-                def remember(module,args,result):
-                    capture["encoded"] = result
-                handle = model.condition_encoder.register_forward_hook(remember)
-                try:
-                    reset_seed()
-                    baseline = model.encode(cond)
-                finally:
-                    handle.remove()
-                encoded = capture["encoded"]
-                scale = baseline["scale_mm"]
-                expected_center,expected_scale = self.converter.get_condition_frame(case["sample"]["margin_line"].numpy())
-                frame_error = abs(float(scale[0])-float(case["sample"]["fdg_scale_mm"]))
-                center_error = float(np.linalg.norm(expected_center-case["sample"]["fdg_center_mm"].numpy()))
-                frame_error = max(frame_error,abs(expected_scale-float(scale[0])))
-                check = self.build_cache(model,cond,scale,encoded=encoded)
-                if not torch.allclose(check["coarse_logits"],baseline["coarse_logits"],atol=1e-4,rtol=1e-4):
-                    raise RuntimeError("same-encoding fixed-frame cache differs from original forward")
-                # 独立重复前向使用同种子，量化残余非确定性，不能混为条件效应。
-                reset_seed()
-                repeated = model.encode(cond)
-                repeat_coarse = float((repeated["coarse_logits"].sigmoid()-baseline["coarse_logits"].sigmoid()).abs().mean())
-                repeat_global = float((repeated["global"]-baseline["global"]).square().mean().sqrt())
-                repeat_volume = float((repeated["volume"]-baseline["volume"]).square().mean().sqrt())
-                if not torch.allclose(repeated["coarse_logits"],baseline["coarse_logits"],atol=1e-4,rtol=1e-4):
-                    self.emit({"event":"repeat_variability","step":step,"slot":case["slot"],
-                        "split":case["split"],"coarse_prob_delta_mean":repeat_coarse,
-                        "global_delta_rms":repeat_global,"volume_delta_rms":repeat_volume})
-                globals_by_split.setdefault(case["split"],[]).append(baseline["global"][0].cpu())
-                row = {"event":"case","step":step,"split":case["split"],"slot":case["slot"],
-                       "fdi":case["fdi"],"donor_fdi":donor_case["fdi"],
-                       "frame_scale_error_mm":frame_error,"frame_center_error_mm":center_error,
-                       "mode":"baseline","repeat_coarse_prob_delta_mean":repeat_coarse,
-                       "repeat_global_delta_rms":repeat_global,"repeat_volume_delta_rms":repeat_volume,
-                       **self.evaluate(model,baseline,case)}
-                rows.append(row)
-                self.emit(row)
-                for name,variant,override in self.variants(cond,donor,case):
-                    reset_seed()
-                    cache = self.build_cache(model,variant,scale,override_size=override,
-                        encoded=encoded if name=="oracle_size_spatial_only" else None)
-                    item = {"event":"case","step":step,"split":case["split"],"slot":case["slot"],
-                            "fdi":case["fdi"],"mode":name,"diagnostic_only":True,
-                            **self.evaluate(model,cache,case,baseline)}
-                    rows.append(item)
-                    self.emit(item)
-            for split in globals_by_split:
-                vectors = torch.stack(globals_by_split[split])
-                unit = F.normalize(vectors,dim=-1)
-                sim = unit@unit.T
-                mask = ~torch.eye(len(vectors),dtype=torch.bool)
-                self.emit({"event":"global_distribution","step":step,"split":split,"count":len(vectors),
-                           "feature_std_mean":float(vectors.std(dim=0,unbiased=False).mean()),
-                           "pairwise_cosine_mean":float(sim[mask].mean()) if mask.any() else None})
-                for mode in sorted({x["mode"] for x in rows}):
-                    selected = [x for x in rows if x["split"]==split and x["mode"]==mode]
-                    keys = ("coarse_iou","coarse_recall","autonomous_iou_unbounded","gt_parent_fine_iou",
-                            "gt_cell_fine_recall","offset_mae_on_gt","offset_saturation","size_mae_mm",
-                            "effective_size_mae_mm","intersection_recall_on_gt","global_cosine",
-                            "global_delta_rms","volume_delta_rms","coarse_prob_delta_mean","offset_delta_on_gt",
-                            "repeat_coarse_prob_delta_mean","repeat_global_delta_rms","repeat_volume_delta_rms")
-                    self.emit({"event":"diagnostic_summary","step":step,"split":split,"mode":mode,
-                               "cases":len(selected),"within_capacity_count":sum(x["within_capacity"] for x in selected),
-                               **{k:float(np.mean([x[k] for x in selected])) for k in keys if k in selected[0]}})
-        self.report.update(complete=True,elapsed_seconds=perf_counter()-started,
-                           peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20)
-        self.save()
+        accum = {}
+        for step in range(epoch+1,epoch+self.report["steps"]+1):
+            i = (step-epoch-1)%len(train)
+            if i==0:
+                order = rng.permutation(len(train))
+            case = train[int(order[i])]
+            self.activate(case)
+            opt.zero_grad(set_to_none=True)
+            loss,terms = self.loss(model,generator)
+            if not bool(torch.isfinite(loss)):
+                raise FloatingPointError("nonfinite joint loss")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+            opt.step()
+            for k,value in {"loss":loss,**terms}.items():
+                accum[k] = accum.get(k,0.)+float(value.detach())
+            if (step-epoch)%100==0:
+                self.emit({"event":"training","arm":self.arm,"step":step,"losses":{k:v/100 for k,v in accum.items()},
+                           "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
+                           "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20,
+                           "elapsed_seconds":perf_counter()-started})
+                accum = {}
+            if (step-epoch)%2000==0:
+                save_checkpoint(save_path=str(self.output/f"{self.arm}_{step}.pt"),network=model,optimizer=opt,
+                                loss=float(loss.detach()),curr_iter=step,save_best_only=False,
+                                extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
+                                    "model_class":type(model).__name__,"feature_sampling":"trilinear",
+                                    "offset_fourier":True,"offset_capacity":True,"class_capacity":True,
+                                    "wide_hidden":256,"wide_layers":4,"class_hidden":256,"class_layers":4,
+                                    "experiment":"spatial_condition_100_cases","research_only":True,
+                                    "arm":self.arm,"source_step":self.report["initial_step"],
+                                    "initial_checkpoint":self.report["initial_checkpoint"],
+                                    "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
+                self.evaluate_all(model,cases if step==epoch+self.report["steps"] else monitor,step)
+        self.emit({"event":"arm_complete","arm":self.arm,"step":step,"elapsed_seconds":perf_counter()-started})
+        del model,opt
+        torch.cuda.empty_cache()
 
 
 if __name__=="__main__":
-    experiment = ConditionExperiment(Path(os.environ["TF_PROJECT"]),Path(os.environ["TF_DB"]),Path(os.environ["TF_RESULTS"]))
+    experiment = MultiCaseExperiment(Path(os.environ["TF_PROJECT"]),Path(os.environ["TF_DB"]),Path(os.environ["TF_RESULTS"]))
     try:
         experiment.run()
     finally:
