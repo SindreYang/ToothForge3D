@@ -33,7 +33,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 32768, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "offset_capacity_ablation", "prior_run": "46262940825-1", "initial_checkpoint": "outputs/regression/runs/46262940825-1/offset_normal_130000.pt", "steps": 12000, "arms": ["normal_control", "joint_geometry", "wide_normal"], "lr": 3e-4, "initial_step": 130000, "wide_hidden": 256, "wide_layers": 4, "edge_weight": 0.5, "normal_weight": 0.1, "sampling": "all_gt_active_cells", "fresh_optimizer": True, "frozen_backbone": True, "results": []}
+                       "input_augmentation": False, "experiment": "classification_topology_ablation", "prior_run": "46263932331-1", "initial_checkpoint": "outputs/regression/runs/46263932331-1/wide_normal_142000.pt", "steps": 12000, "arms": ["class_control", "class_topology"], "lr": 3e-4, "initial_step": 142000, "topology_weight": 0.5, "wide_hidden": 256, "wide_layers": 4, "edge_weight": 0.5, "normal_weight": 0.1, "sampling": "all_gt_plus_candidate_background", "fresh_optimizer": True, "frozen_backbone": True, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -60,7 +60,7 @@ class SingleCaseExperiment:
             margin_points=self.sample["margin_line"].shape[0], config=self.mc).cuda()
 
     @staticmethod
-    def predict_trilinear(model, cache, coords):
+    def predict_trilinear(model, cache, coords, *, return_features=False):
         """实验专用：仅替换父格特征读取；模型结构、局部编码和输出均不变。"""
         c = model.config
         if coords.ndim != 3 or coords.shape[-1] != 3 or coords.shape[0] != cache["volume"].shape[0]:
@@ -90,13 +90,20 @@ class SingleCaseExperiment:
             phase = xyz[..., None] * freq * torch.pi
             encoding = torch.cat((phase.sin(), phase.cos()), dim=-1).flatten(-2)
             offset_features = torch.cat((features, encoding), dim=-1)
+            if return_features:
+                return offset_features, raw[...,0], raw[...,4:7]
             delta = model.offset_fourier(offset_features)
             if hasattr(model, "offset_capacity"):
                 delta = delta + model.offset_capacity(offset_features)
             raw = torch.cat((raw[..., :1], raw[..., 1:4] + delta, raw[..., 4:]), dim=-1)
-        return {"fine_logits":raw[...,0],
+        fine, flags = raw[...,0],raw[...,4:7]
+        if hasattr(model,"class_capacity"):
+            residual = model.class_capacity(offset_features)
+            fine = fine + residual[...,0]
+            flags = flags + residual[...,1:4]
+        return {"fine_logits":fine,
                 "dual_offsets":torch.sigmoid(raw[...,1:4])*2.0-.5,
-                "intersected_logits":raw[...,4:7]}
+                "intersected_logits":flags}
 
     def mesh_metrics(self, pred, label):
         if not pred["valid"]:
@@ -110,6 +117,25 @@ class SingleCaseExperiment:
                 SindreMesh([v.cpu().numpy(), f.cpu().numpy()]).save(
                     str(self.output / (label + "_diagnostic.ply")))
             result = {"vertices": len(v), "faces": len(f)}
+            if len(f):
+                edges = torch.cat((f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]))
+                edges,count = torch.unique(edges.sort(dim=1).values,dim=0,return_counts=True)
+                boundary = edges[count==1]
+                if len(boundary):
+                    endpoints = v[boundary]
+                    points = torch.cat((endpoints[:,0],endpoints[:,1],endpoints.mean(1)))
+                    margin = self.batch["margin_line"][0].float()
+                    direction = margin.roll(-1,0)-margin
+                    norm = direction.square().sum(-1).clamp_min(1e-12)
+                    dist = []
+                    for part in points.split(512):
+                        d = part[:,None]-margin[None]
+                        t = ((d*direction[None]).sum(-1)/norm[None]).clamp(0,1)
+                        dist.append((d-t[...,None]*direction[None]).square().sum(-1).amin(1).sqrt())
+                    distance = torch.cat(dist).reshape(3,-1).amax(0)
+                    result["off_margin_boundary_edges"] = int((distance>.3).sum())
+                else:
+                    result["off_margin_boundary_edges"] = 0
             try:
                 result.update(self.converter.get_roundtrip_geometry(
                     self.ref_v, self.ref_f, self.sample["margin_line"].numpy(), v, f))
@@ -351,101 +377,137 @@ class SingleCaseExperiment:
         return {**self.batch,"fine_coords":query[None],"fine_active":mask.float()[None],
                 "fdg_target_offsets":offsets[None],"fdg_target_intersected":flags[None]}
 
+    @staticmethod
+    def capacity_head(width, hidden, depth, output):
+        layers = []
+        for _ in range(depth):
+            layers.extend((torch.nn.Linear(width,hidden),torch.nn.SiLU()))
+            width = hidden
+        layers.append(torch.nn.Linear(width,output))
+        return torch.nn.Sequential(*layers).cuda()
+
     def fit(self, mode, steps=12000, *, arm):
-        """同一130000步起点、冻结主干、FP32，对比联合监督与偏移容量。"""
+        """冻结偏移与共享特征，独立训练粗分类和细体素/相交残差。"""
         set_global_seeds(self.report["seed"])
         model = self.new_model()
         width = model.local_head[0].in_features + 42
-        model.offset_fourier = torch.nn.Sequential(torch.nn.Linear(width,128),
-            torch.nn.SiLU(),torch.nn.Linear(128,3)).cuda()
+        model.offset_fourier = self.capacity_head(width,128,1,3)
+        model.offset_capacity = self.capacity_head(width,self.report["wide_hidden"],self.report["wide_layers"],3)
         initial = self.project / self.report["initial_checkpoint"]
-        if not initial.is_file():
-            raise FileNotFoundError(initial)
         epoch, initial_loss, _ = load_checkpoint(str(initial),model,strict=True,map_location="cpu")
         if epoch != self.report["initial_step"] or not np.isfinite(initial_loss):
             raise ValueError(f"wrong checkpoint {epoch}, {initial_loss}")
         model.predict_at_coords = MethodType(self.predict_trilinear,model)
         model.requires_grad_(False)
-        model.offset_fourier.requires_grad_(True)
-        if arm == "wide_normal":
-            # 保留原偏移头，附加四层256通道残差MLP。末层零初始化，确保初始函数一致。
-            layers = []
-            in_width = width
-            for _ in range(self.report["wide_layers"]):
-                layers.extend((torch.nn.Linear(in_width,self.report["wide_hidden"]),torch.nn.SiLU()))
-                in_width = self.report["wide_hidden"]
-            layers.append(torch.nn.Linear(in_width,3))
-            model.offset_capacity = torch.nn.Sequential(*layers).cuda()
-            torch.nn.init.zeros_(model.offset_capacity[-1].weight)
-            torch.nn.init.zeros_(model.offset_capacity[-1].bias)
+        model.coarse_head.requires_grad_(True)
+        model.class_capacity = self.capacity_head(width,256,4,4)
+        torch.nn.init.zeros_(model.class_capacity[-1].weight)
+        torch.nn.init.zeros_(model.class_capacity[-1].bias)
         model.eval()
         trainable = [p for p in model.parameters() if p.requires_grad]
-        opt = torch.optim.AdamW(trainable,lr=self.report["lr"],
-                                weight_decay=.01,betas=(.9,.95))
+        opt = torch.optim.AdamW(trainable,lr=self.report["lr"],weight_decay=.01,betas=(.9,.95))
+        generator = torch.Generator(device="cuda").manual_seed(self.report["seed"]+epoch)
         self.pairs = self.neighbor_pairs()
-        self.report.update(initial_epoch=epoch,initial_loss=float(initial_loss),
-            trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
-            total_parameters=sum(p.numel() for p in model.parameters()),
-            training_cells=len(self.gt))
-        # 固定真实拓扑只用于训练监督及诊断；自主生成不读取真实坐标。
         self.prepare_geometry()
-        edge_weight = self.report["edge_weight"] if arm=="joint_geometry" else 0.
-        normal_weight = self.report["normal_weight"]
+        topology_weight = self.report["topology_weight"] if arm=="class_topology" else 0.
+        r,c = self.mc.resolution,self.mc.coarse_resolution
+        stride = r//c
         with torch.no_grad():
             cache = model.encode(self.condition)
-            before = model.predict_at_coords(cache,self.gt[None])
-            initial_fine = before["fine_logits"].detach().clone()
-            initial_flags = before["intersected_logits"].detach().clone()
+            initial_offset = model.predict_at_coords(cache,self.gt[None])["dual_offsets"].clone()
+            coarse_true = self.batch["coarse_target"][0].bool()
+            # 训练候选包含真实父格、邻域与原模型宽阈值预测父格；GT不参与自主推理。
+            parent_mask = coarse_true | (F.max_pool3d(coarse_true.float()[None,None],3,1,1)[0,0]>0)
+            parent_mask |= cache["coarse_logits"][0].sigmoid()>=.1
+            parents = torch.nonzero(parent_mask)
+            children = torch.cartesian_prod(*(torch.arange(stride,device="cuda"),)*3)
+            coords = (parents[:,None]*stride+children[None]).reshape(-1,3)
+            negative = coords[self.lookup[self.ids(coords)]<0]
+            # 每步完整覆盖真实活跃体素；负例半数来自初始网络高分错误候选。
+            # 固定缓存仅含输入条件提取特征，不含目标偏移；记录缓存与峰值。
+            def build(coords):
+                chunks = [model.predict_at_coords(cache,p[None],return_features=True) for p in coords.split(8192)]
+                return tuple(torch.cat([part[i][0] for part in chunks],dim=0) for i in range(3))
+            pos_feat,pos_fine,pos_flags = build(self.gt)
+            neg_feat,neg_fine,neg_flags = build(negative)
+            hard = torch.where(neg_fine.sigmoid()>=.35)[0]
+            if not len(hard):
+                hard = torch.arange(len(negative),device="cuda")
+            if not len(negative):
+                raise ValueError("empty classification background")
         self.emit({"arm":arm,"event":"arm_configuration",
                    "trainable_parameters":sum(p.numel() for p in trainable),
                    "total_parameters":sum(p.numel() for p in model.parameters()),
-                   "edge_weight":edge_weight,"normal_weight":normal_weight,
-                   "offset_capacity":arm=="wide_normal"})
+                   "topology_weight":topology_weight,"positive_cells":len(self.gt),
+                   "negative_pool":len(negative),"hard_negative_pool":len(hard),
+                   "feature_cache_mib":sum(x.numel()*x.element_size() for x in
+                       (pos_feat,pos_fine,pos_flags,neg_feat,neg_fine,neg_flags))/2**20,
+                   "gpu_free_total_mib":[n/2**20 for n in torch.cuda.mem_get_info()]})
         self.evaluate(model,f"{arm}_{epoch}",export=True)
-        # 缓存冻结特征；每步覆盖全部真实活跃体素，不混入背景或分类损失。
-        # 全程FP32，B仅改变监督项，C仅增加容量；Offset SmoothL1 beta=0.1不变。
+        gt_flags = self.flags.float()
+        neg_count = max(1,self.report["query_count"]-len(self.gt))
+        coarse_label = coarse_true.float()
+        coarse_pw = ((1-coarse_label).sum()/coarse_label.sum().clamp_min(1)).clamp(1,20)
         torch.cuda.reset_peak_memory_stats()
         for step in range(epoch+1,epoch+steps+1):
+            n_hard = neg_count//2
+            ix = torch.cat((hard[torch.randint(len(hard),(n_hard,),device="cuda",generator=generator)],
+                            torch.randint(len(negative),(neg_count-n_hard,),device="cuda",generator=generator)))
             opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda",enabled=False):
-                prediction = model.predict_at_coords(cache,self.gt[None])
-                pred = prediction["dual_offsets"][0].float()
-                offset_loss = F.smooth_l1_loss(pred,self.offsets.float(),beta=.1)
-                edge_loss,normal_loss,_,_ = self.geometry_terms(pred)
-                loss = offset_loss + edge_weight*edge_loss + normal_weight*normal_loss
+                residual = model.class_capacity(torch.cat((pos_feat,neg_feat[ix])))
+                pf = pos_fine + residual[:len(self.gt),0]
+                nf = neg_fine[ix] + residual[len(self.gt):,0]
+                pi = pos_flags + residual[:len(self.gt),1:]
+                ni = neg_flags[ix] + residual[len(self.gt):,1:]
+                coarse = model.coarse_head(cache["volume"])[0,0]
+                cp = coarse.sigmoid()
+                coarse_loss = F.binary_cross_entropy_with_logits(coarse,coarse_label,pos_weight=coarse_pw)
+                coarse_loss += 1-(2*(cp*coarse_label).sum()+1)/(cp.sum()+coarse_label.sum()+1)
+                # 等权正负BCE，避免大量背景淹没真实表面。
+                fine_loss = .5*(F.softplus(-pf).mean()+F.softplus(nf).mean())
+                flag_loss = F.binary_cross_entropy_with_logits(pi,gt_flags)
+                # 背景相交标记无真实几何定义，只作为弱抑制项；两组一致。
+                flag_loss += .1*F.softplus(ni).mean()
+                # 真实三角面的软顶点覆盖 + 相交置信与存在置信一致性。
+                # 这是局部覆盖代理损失，不是严格流形/孔洞约束。
+                p = pf.sigmoid()
+                coverage = (1-p[self.geom_faces].prod(-1)).mean()
+                support = (pi.sigmoid()*(1-p[:,None])).mean()
+                support += (ni.sigmoid()*(1-nf.sigmoid()[:,None])).mean()
+                topology = coverage+support
+                loss = coarse_loss+fine_loss+flag_loss+topology_weight*topology
             if not bool(torch.isfinite(loss)):
-                raise FloatingPointError("nonfinite offset loss")
+                raise FloatingPointError("nonfinite classification loss")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable,1.,error_if_nonfinite=True)
             opt.step()
             if step%100==0 or step==epoch+steps:
                 self.emit({"mode":mode,"arm":arm,"step":step,"loss":float(loss.detach()),
-                    "offset_mae":float((pred.detach()-self.offsets).abs().mean()),
-                    "offset_loss":float(offset_loss.detach()),"edge_loss":float(edge_loss.detach()),
-                    "normal_loss":float(normal_loss.detach()),
-                    "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
-                    "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20})
+                           "coarse_loss":float(coarse_loss.detach()),"fine_loss":float(fine_loss.detach()),
+                           "flag_loss":float(flag_loss.detach()),"coverage_loss":float(coverage.detach()),
+                           "support_loss":float(support.detach()),
+                           "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
+                           "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20})
             if step%2000==0 or step==epoch+steps:
                 with torch.no_grad():
-                    check = model.predict_at_coords(cache,self.gt[None])
-                    if not torch.equal(initial_fine,check["fine_logits"]) or not torch.equal(initial_flags,check["intersected_logits"]):
-                        raise RuntimeError("frozen classification output changed")
+                    check = model.predict_at_coords(cache,self.gt[None])["dual_offsets"]
+                    if not torch.equal(initial_offset,check):
+                        raise RuntimeError("frozen geometry changed")
                 label = f"{arm}_{step:05d}"
                 save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
                     optimizer=opt,loss=float(loss.detach()),curr_iter=step,
                     extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
-                                "experiment":"offset_capacity_ablation","arm":arm,
-                                "offset_capacity":arm=="wide_normal",
-                                "wide_hidden":self.report["wide_hidden"],"wide_layers":self.report["wide_layers"],
-                                "edge_weight":edge_weight,"normal_weight":normal_weight,
+                                "experiment":"classification_topology_ablation","arm":arm,
                                 "feature_sampling":"trilinear","offset_fourier":True,
-                                "fourier_frequencies":[1,2,4,8,16,32,64],
-                                "frozen_backbone":True,"training_precision":"float32",
+                                "offset_capacity":True,"wide_hidden":256,"wide_layers":4,
+                                "class_capacity":True,"class_hidden":256,"class_layers":4,
+                                "topology_weight":topology_weight,"frozen_geometry":True,
                                 "initial_checkpoint":self.report["initial_checkpoint"],
                                 "seed":self.report["seed"],"research_only":True},
                     save_best_only=False)
                 self.evaluate(model,label,export=True)
-        del model,opt,cache
+        del model,opt,cache,pos_feat,neg_feat
         torch.cuda.empty_cache()
 
     def run(self):
@@ -509,7 +571,7 @@ class SingleCaseExperiment:
                            background_shell_cells=len(self.shell_parents))
         self.save()
         for arm in self.report["arms"]:
-            self.fit("offset_only_all_positive", steps=self.report["steps"], arm=arm)
+            self.fit("classification_all_positive_hard_negative", steps=self.report["steps"], arm=arm)
         self.report["complete"]=True
         self.save()
 
