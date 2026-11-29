@@ -32,7 +32,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 32768, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "intersection_weight_refinement", "prior_run": "46240969057-1", "initial_checkpoint": "outputs/regression/runs/46240969057-1/low_lr_64000.pt", "intersection_weight": 2.0, "steps": 12000, "lr": 2e-5, "sampling": "balanced_weighted", "fresh_optimizer": False, "results": []}
+                       "input_augmentation": False, "experiment": "fdg_topology_factorial_diagnosis", "prior_run": "46245105022-1", "initial_checkpoint": "outputs/regression/runs/46240969057-1/low_lr_64000.pt", "steps": 0, "training": False, "boundary_tolerance_mm": 0.3, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -70,6 +70,40 @@ class SingleCaseExperiment:
                 SindreMesh([v.cpu().numpy(), f.cpu().numpy()]).save(
                     str(self.output / (label + "_diagnostic.ply")))
             result = {"vertices": len(v), "faces": len(f)}
+            if len(f):
+                # 开放冠颈缘是合法边界；单独统计远离真实颈缘的异常边。
+                edge = torch.cat((f[:, [0,1]], f[:, [1,2]], f[:, [2,0]]))
+                edge = edge.sort(dim=1).values
+                edge, count = torch.unique(edge, dim=0, return_counts=True)
+                boundary = edge[count == 1]
+                result.update(nonmanifold_edges=int((count > 2).sum()),
+                              boundary_edges=len(boundary))
+                if len(boundary):
+                    endpoints = v[boundary]
+                    midpoint = endpoints.mean(dim=1)
+                    points = torch.cat((endpoints[:,0], endpoints[:,1], midpoint))
+                    margin = self.batch["margin_line"][0].float()
+                    start, end = margin, margin.roll(-1, dims=0)
+                    direction = end - start
+                    norm = direction.square().sum(-1).clamp_min(1e-12)
+                    distances = []
+                    for part in points.split(512):
+                        delta = part[:,None] - start[None]
+                        t = ((delta * direction[None]).sum(-1) / norm[None]).clamp(0,1)
+                        dist = (delta - t[...,None] * direction[None]).square().sum(-1)
+                        distances.append(dist.amin(dim=1).sqrt())
+                    distance = torch.cat(distances).reshape(3,-1).amax(dim=0)
+                    result["off_margin_boundary_edges"] = int(
+                        (distance > self.report["boundary_tolerance_mm"]).sum())
+                    result["boundary_distance_p95_mm"] = float(torch.quantile(distance, .95))
+                else:
+                    result["off_margin_boundary_edges"] = 0
+                # 退化面、重复面不隐式修复，保留原始诊断结果。
+                tri = v[f]
+                area2 = torch.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0],dim=-1).norm(dim=-1)
+                result["degenerate_faces"] = int((area2 <= 1e-10).sum())
+                result["duplicate_faces"] = len(f)-len(torch.unique(f.sort(dim=1).values,dim=0))
+
             try:
                 result.update(self.converter.get_roundtrip_geometry(
                     self.ref_v, self.ref_f, self.sample["margin_line"].numpy(), v, f))
@@ -199,59 +233,89 @@ class SingleCaseExperiment:
         return {**self.batch,"fine_coords":query[None],"fine_active":mask.float()[None],
                 "fdg_target_offsets":offsets[None],"fdg_target_intersected":flags[None]}
 
-    def fit(self, mode, steps=6000):
-        """继续64000步检查点及优化器，仅提高相交损失权重。"""
+    @torch.inference_mode()
+    def diagnose(self):
+        """控制变量定位 FDG 孔洞，GT 仅供诊断，不用于自主生成。"""
         set_global_seeds(self.report["seed"])
         model = self.new_model()
         initial = self.project / self.report["initial_checkpoint"]
         if not initial.is_file():
             raise FileNotFoundError(initial)
-        opt = torch.optim.AdamW(model.parameters(),lr=1e-4,weight_decay=.01,betas=(.9,.95))
-        epoch, initial_loss, _ = load_checkpoint(str(initial), model, optimizer=opt, strict=True, map_location="cpu")
-        if epoch != 64000 or not np.isfinite(initial_loss):
-            raise ValueError(f"expected step 64000, got {epoch}, {initial_loss}")
-        self.report.update(initial_epoch=epoch, initial_loss=float(initial_loss))
-        for group in opt.param_groups:
-            group["lr"] = self.report["lr"]
-        self.evaluate(model, "intersection_64000", export=True)
-        generator = torch.Generator(device="cuda").manual_seed(self.report["seed"] + 64000)
-        lc = FDGLossConfig(max_positive_weight=20. if mode.endswith("_weighted") else 1., intersection_weight=self.report["intersection_weight"])
-        loss = CrownFDGLoss(lc).cuda()
-        # 查询数量改变，采用独立可复现随机流，不重放旧采样。
-        self.report["query_seed"] = self.report["seed"] + 64000
+        step, initial_loss, _ = load_checkpoint(str(initial), model, strict=True, map_location="cpu")
+        if step != 64000 or not np.isfinite(initial_loss):
+            raise ValueError(f"expected step 64000, got {step}, {initial_loss}")
+        self.report.update(initial_epoch=step, initial_loss=float(initial_loss))
+        model.eval()
         torch.cuda.reset_peak_memory_stats()
-        for step in range(epoch+1,epoch+steps+1):
-            model.train()
-            batch = self.make_query(mode,generator)
-            opt.zero_grad(set_to_none=True)
-            with torch.autocast("cuda",dtype=torch.bfloat16,enabled=torch.cuda.is_bf16_supported()):
-                prediction = model(batch,batch["fine_coords"])
-            margin = get_margin_meshes(model,prediction,batch,self.converter,loss) if step%16==0 else None
-            terms = loss(prediction,batch,margin_meshes=margin)
-            if not bool(torch.isfinite(terms["loss"])):
-                raise FloatingPointError("nonfinite loss")
-            terms["loss"].backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
-            opt.step()
-            if step == 1 or step % 100 == 0 or step == epoch+steps:
-                self.emit({"mode":mode,"step":step,
-                           "positive_fraction":float(batch["fine_active"].mean()),
-                           "losses":{k:float(v.detach()) for k,v in terms.items() if v.numel()==1},
-                           "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
-                           "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20})
-            if step % 2000 == 0 or step == epoch+steps:
-                label = f"intersection_{step:05d}"
-                save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
-                    optimizer=opt,loss=float(terms["loss"].detach()),curr_iter=step,
-                    extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
-                                "loss_config":asdict(lc),"experiment":"intersection_weight_refinement",
-                                "initial_checkpoint":self.report["initial_checkpoint"],
-                                "seed":self.report["seed"],"query_count":self.report["query_count"],
-                                "jaw_points":self.report["jaw_points"],"research_only":True},
-                    save_best_only=False)
-                self.evaluate(model,label,export=True)
-        del model,opt,loss
-        torch.cuda.empty_cache()
+        cache = model.encode(self.condition)
+
+        def predict_at(coords):
+            parts = [model.predict_at_coords(cache, p[None]) for p in coords.split(8192)]
+            return {k:torch.cat([part[k][0] for part in parts]) for k in parts[0]}
+
+        def decode(label, coords, offsets, logits, *, assisted, extra=None):
+            pred = {"valid":len(coords)>0, "coords":coords,
+                    "dual_offsets":offsets, "intersected_logits":logits}
+            item = {"label":label,"gt_assisted":assisted,"input_cells":len(coords)}
+            if extra:
+                item.update(extra)
+            item["mesh"] = self.mesh_metrics(pred,label)
+            self.emit(item)
+            return item
+
+        true_logits = self.flags.float()*40-20
+        gt_pred = predict_at(self.gt)
+        gt_offset = gt_pred["dual_offsets"]
+        gt_logits = gt_pred["intersected_logits"]
+        decode("A_gt_roundtrip",self.gt,self.offsets,true_logits,assisted=True)
+        decode("B_gt_topology_pred_offset",self.gt,gt_offset,true_logits,assisted=True)
+        decode("C_gt_coords_offsets_pred_flags",self.gt,self.offsets,gt_logits,assisted=True)
+        decode("D_gt_coords_pred_offset_flags",self.gt,gt_offset,gt_logits,assisted=True)
+
+        # 固定第六轮训练病例已知的校准阈值；不得当独立验证阈值。
+        # 不使用 GT 补充或选择自主预测体素。
+        model.config = replace(self.mc,structure_threshold=.1,fine_threshold=.85)
+        autonomous = model.predict(self.condition)[0]
+        if not autonomous["valid"]:
+            raise ValueError("calibrated autonomous prediction empty")
+        coords = autonomous["coords"]
+        offsets = autonomous["dual_offsets"]
+        logits = autonomous["intersected_logits"]
+        index = self.lookup[self.ids(coords)]
+        match = index >= 0
+        common_coords = coords[match]
+        common_offsets = offsets[match]
+        common_logits = logits[match]
+        common_gt_offset = self.offsets[index[match]]
+        common_gt_logits = true_logits[index[match]]
+        self.report.update(pred_cells=len(coords), true_cells=len(self.gt),
+                           shared_cells=int(match.sum()), missing_cells=len(self.gt)-int(match.sum()),
+                           false_positive_cells=int((~match).sum()))
+        self.save()
+        # 共同体素的真实连接给出漏检造成的孔洞下界；删除误报仅作为 GT 诊断。
+        decode("E_shared_gt_offset_flags",common_coords,common_gt_offset,common_gt_logits,assisted=True)
+        decode("F_shared_pred_offset_gt_flags",common_coords,common_offsets,common_gt_logits,assisted=True)
+        decode("G_shared_gt_offset_pred_flags",common_coords,common_gt_offset,common_logits,assisted=True)
+        decode("H_shared_pred_offset_flags",common_coords,common_offsets,common_logits,assisted=True)
+
+        # 真实坐标和自主坐标分别扫描相交阈值。移动 logit 等价于更改 sigmoid 阈值，
+        # 保持生产 get_mesh 实现及 0.5 默认阈值完全不变。
+        for threshold in (.2,.35,.5,.65,.75,.85,.9,.95):
+            shift = float(np.log(threshold/(1-threshold)))
+            flags = gt_logits > shift
+            truth = self.flags.bool()
+            tp = int((flags & truth).sum())
+            metrics = {"intersection_threshold":threshold,
+                       "intersection_precision_on_gt":tp/max(int(flags.sum()),1),
+                       "intersection_recall_on_gt":tp/max(int(truth.sum()),1)}
+            suffix = f"{int(threshold*100):02d}"
+            decode("oracle_flags_t"+suffix,self.gt,gt_offset,gt_logits-shift,
+                   assisted=True,extra=metrics)
+            decode("autonomous_flags_t"+suffix,coords,offsets,logits-shift,
+                   assisted=False,extra={**metrics,"coarse_threshold":.1,"fine_threshold":.85})
+        self.report.update(peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20,
+                           peak_reserved_mib=torch.cuda.max_memory_reserved()/2**20)
+        self.save()
 
     def run(self):
         self.save()
@@ -312,7 +376,7 @@ class SingleCaseExperiment:
         self.report.update(gt_cells=len(self.gt),gt_coarse_cells=len(self.active_parents),
                            background_shell_cells=len(self.shell_parents))
         self.save()
-        self.fit("balanced_weighted", steps=self.report["steps"])
+        self.diagnose()
         self.report["complete"]=True
         self.save()
 
