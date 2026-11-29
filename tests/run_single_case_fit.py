@@ -33,7 +33,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 32768, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "offset_geometry_loss_ablation", "prior_run": "46262106379-1", "initial_checkpoint": "outputs/regression/runs/46262106379-1/offset_fp32_118000.pt", "steps": 12000, "arms": ["offset_control", "offset_edge", "offset_normal"], "lr": 3e-4, "initial_step": 118000, "edge_weight": 0.5, "normal_weight": 0.1, "sampling": "all_gt_active_cells", "fresh_optimizer": True, "frozen_backbone": True, "results": []}
+                       "input_augmentation": False, "experiment": "offset_capacity_ablation", "prior_run": "46262940825-1", "initial_checkpoint": "outputs/regression/runs/46262940825-1/offset_normal_130000.pt", "steps": 12000, "arms": ["normal_control", "joint_geometry", "wide_normal"], "lr": 3e-4, "initial_step": 130000, "wide_hidden": 256, "wide_layers": 4, "edge_weight": 0.5, "normal_weight": 0.1, "sampling": "all_gt_active_cells", "fresh_optimizer": True, "frozen_backbone": True, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -89,7 +89,10 @@ class SingleCaseExperiment:
             freq = xyz.new_tensor([1., 2., 4., 8., 16., 32., 64.])
             phase = xyz[..., None] * freq * torch.pi
             encoding = torch.cat((phase.sin(), phase.cos()), dim=-1).flatten(-2)
-            delta = model.offset_fourier(torch.cat((features, encoding), dim=-1))
+            offset_features = torch.cat((features, encoding), dim=-1)
+            delta = model.offset_fourier(offset_features)
+            if hasattr(model, "offset_capacity"):
+                delta = delta + model.offset_capacity(offset_features)
             raw = torch.cat((raw[..., :1], raw[..., 1:4] + delta, raw[..., 4:]), dim=-1)
         return {"fine_logits":raw[...,0],
                 "dual_offsets":torch.sigmoid(raw[...,1:4])*2.0-.5,
@@ -349,7 +352,7 @@ class SingleCaseExperiment:
                 "fdg_target_offsets":offsets[None],"fdg_target_intersected":flags[None]}
 
     def fit(self, mode, steps=12000, *, arm):
-        """同一118000步起点、冻结主干、FP32，分别对比差分和法线监督。"""
+        """同一130000步起点、冻结主干、FP32，对比联合监督与偏移容量。"""
         set_global_seeds(self.report["seed"])
         model = self.new_model()
         width = model.local_head[0].in_features + 42
@@ -364,8 +367,20 @@ class SingleCaseExperiment:
         model.predict_at_coords = MethodType(self.predict_trilinear,model)
         model.requires_grad_(False)
         model.offset_fourier.requires_grad_(True)
+        if arm == "wide_normal":
+            # 保留原偏移头，附加四层256通道残差MLP。末层零初始化，确保初始函数一致。
+            layers = []
+            in_width = width
+            for _ in range(self.report["wide_layers"]):
+                layers.extend((torch.nn.Linear(in_width,self.report["wide_hidden"]),torch.nn.SiLU()))
+                in_width = self.report["wide_hidden"]
+            layers.append(torch.nn.Linear(in_width,3))
+            model.offset_capacity = torch.nn.Sequential(*layers).cuda()
+            torch.nn.init.zeros_(model.offset_capacity[-1].weight)
+            torch.nn.init.zeros_(model.offset_capacity[-1].bias)
         model.eval()
-        opt = torch.optim.AdamW(model.offset_fourier.parameters(),lr=self.report["lr"],
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(trainable,lr=self.report["lr"],
                                 weight_decay=.01,betas=(.9,.95))
         self.pairs = self.neighbor_pairs()
         self.report.update(initial_epoch=epoch,initial_loss=float(initial_loss),
@@ -374,16 +389,21 @@ class SingleCaseExperiment:
             training_cells=len(self.gt))
         # 固定真实拓扑只用于训练监督及诊断；自主生成不读取真实坐标。
         self.prepare_geometry()
-        edge_weight = self.report["edge_weight"] if arm=="offset_edge" else 0.
-        normal_weight = self.report["normal_weight"] if arm=="offset_normal" else 0.
+        edge_weight = self.report["edge_weight"] if arm=="joint_geometry" else 0.
+        normal_weight = self.report["normal_weight"]
         with torch.no_grad():
             cache = model.encode(self.condition)
             before = model.predict_at_coords(cache,self.gt[None])
             initial_fine = before["fine_logits"].detach().clone()
             initial_flags = before["intersected_logits"].detach().clone()
+        self.emit({"arm":arm,"event":"arm_configuration",
+                   "trainable_parameters":sum(p.numel() for p in trainable),
+                   "total_parameters":sum(p.numel() for p in model.parameters()),
+                   "edge_weight":edge_weight,"normal_weight":normal_weight,
+                   "offset_capacity":arm=="wide_normal"})
         self.evaluate(model,f"{arm}_{epoch}",export=True)
         # 缓存冻结特征；每步覆盖全部真实活跃体素，不混入背景或分类损失。
-        # 全程FP32，三组只改变几何监督项；原偏移 SmoothL1 beta=0.1 不变。
+        # 全程FP32，B仅改变监督项，C仅增加容量；Offset SmoothL1 beta=0.1不变。
         torch.cuda.reset_peak_memory_stats()
         for step in range(epoch+1,epoch+steps+1):
             opt.zero_grad(set_to_none=True)
@@ -396,7 +416,7 @@ class SingleCaseExperiment:
             if not bool(torch.isfinite(loss)):
                 raise FloatingPointError("nonfinite offset loss")
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.offset_fourier.parameters(),1.,error_if_nonfinite=True)
+            torch.nn.utils.clip_grad_norm_(trainable,1.,error_if_nonfinite=True)
             opt.step()
             if step%100==0 or step==epoch+steps:
                 self.emit({"mode":mode,"arm":arm,"step":step,"loss":float(loss.detach()),
@@ -414,7 +434,9 @@ class SingleCaseExperiment:
                 save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
                     optimizer=opt,loss=float(loss.detach()),curr_iter=step,
                     extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
-                                "experiment":"offset_geometry_loss_ablation","arm":arm,
+                                "experiment":"offset_capacity_ablation","arm":arm,
+                                "offset_capacity":arm=="wide_normal",
+                                "wide_hidden":self.report["wide_hidden"],"wide_layers":self.report["wide_layers"],
                                 "edge_weight":edge_weight,"normal_weight":normal_weight,
                                 "feature_sampling":"trilinear","offset_fourier":True,
                                 "fourier_frequencies":[1,2,4,8,16,32,64],
