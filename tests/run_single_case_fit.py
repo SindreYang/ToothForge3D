@@ -1,4 +1,4 @@
-"""第18轮：10个原始病例联合训练、3个保留病例自主验证。
+"""第19轮：原始多病例权重初始化对照，10训练病例及3个保留病例。
 
 沿用现有 WSL2 回归入口、缓存及 SindrePy checkpoint；仅研究，不做网格修复。
 """
@@ -96,11 +96,13 @@ class MultiCaseExperiment:
         self.project,self.source,self.output = project,source,output
         self.output.mkdir(parents=True,exist_ok=True)
         self.report = {
-            "stage":"multi_case_fit","experiment":"wide_joint_10_cases",
+            "stage":"multi_case_fit","experiment":"wide_joint_10_cases_base_init",
             "research_only":True,"complete":False,"seed":1024,
-            "initial_checkpoint":"outputs/regression/runs/46264794041-1/class_control_154000.pt",
+            "initial_checkpoint":"outputs/training/fdg-b1-46175537376/last.pt",
+            "source_epoch":100,"initialization":"original_multicase_base_zero_residual_outputs",
+            "comparison_run":"46267803463-1","query_seed":155024,
             "manifest":"outputs/regression/runs/46266675204-1/multi_case_manifest.json",
-            "initial_step":154000,"steps":12000,"batch_size":1,"query_count":32768,
+            "initial_step":0,"steps":12000,"batch_size":1,"query_count":32768,
             "jaw_points":4096,"head_lr":3e-4,"backbone_lr":3e-5,"precision":"float32",
             "augment":False,"coarse_threshold":.5,"fine_threshold":.5,
             "offset_weight":1.,"normal_weight":.1,"size_prior_weight":.4,
@@ -410,18 +412,32 @@ class MultiCaseExperiment:
         sample = train[0]["sample"]
         base = create_light_fdg_model(image_dim=sample["view_features"].shape[-1],
                    margin_points=sample["margin_line"].shape[0],config=self.mc)
-        model = WideFDGModel(base.condition_encoder,self.mc).cuda()
+        # 原100轮权重严格加载到旧结构，再复制全部同名参数；仅新增残差头允许缺失。
+        source_epoch,initial_loss,_ = load_checkpoint(
+            str(self.project/self.report["initial_checkpoint"]),base,strict=True,map_location="cpu")
+        if source_epoch!=self.report["source_epoch"] or not np.isfinite(initial_loss):
+            raise ValueError(f"wrong original checkpoint: {source_epoch}")
+        model = WideFDGModel(base.condition_encoder,self.mc)
+        missing,unexpected = model.load_state_dict(base.state_dict(),strict=False)
+        prefixes = ("offset_fourier.","offset_capacity.","class_capacity.")
+        expected = {k for k in model.state_dict() if k.startswith(prefixes)}
+        if set(missing)!=expected or unexpected:
+            raise RuntimeError(f"unexpected checkpoint difference: {missing}, {unexpected}")
+        for head in (model.offset_fourier,model.offset_capacity,model.class_capacity):
+            if bool(head[-1].weight.count_nonzero()) or bool(head[-1].bias.count_nonzero()):
+                raise RuntimeError("new residual output must start at zero")
         del base
-        epoch,initial_loss,_ = load_checkpoint(str(self.project/self.report["initial_checkpoint"]),
-                                              model,strict=True,map_location="cpu")
-        if epoch!=self.report["initial_step"] or not np.isfinite(initial_loss):
-            raise ValueError("wrong initial checkpoint")
+        model = model.cuda()
+        epoch = self.report["initial_step"]
+        self.emit({"event":"initialization_verified","source_epoch":source_epoch,
+                   "base_checkpoint_strict":True,"new_residual_only_missing":len(missing),
+                   "zero_residual_outputs":True,"comparison_run":self.report["comparison_run"]})
         heads,backbone = [],[]
         for name,p in model.named_parameters():
             (heads if name.startswith(("offset_fourier.","offset_capacity.","class_capacity.","coarse_head.","local_head.")) else backbone).append(p)
         opt = torch.optim.AdamW([{"params":backbone,"lr":self.report["backbone_lr"]},
                                  {"params":heads,"lr":self.report["head_lr"]}],weight_decay=.01,betas=(.9,.95))
-        generator = torch.Generator(device="cuda").manual_seed(self.report["seed"]+epoch)
+        generator = torch.Generator(device="cuda").manual_seed(self.report["query_seed"])
         rng = np.random.default_rng(self.report["seed"])
         self.report.update(initial_loss=float(initial_loss),model_parameters=sum(p.numel() for p in model.parameters()),
                            trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
@@ -457,8 +473,10 @@ class MultiCaseExperiment:
                                     "model_class":"WideFDGModel","feature_sampling":"trilinear",
                                     "offset_fourier":True,"offset_capacity":True,"class_capacity":True,
                                     "wide_hidden":256,"wide_layers":4,"class_hidden":256,"class_layers":4,
-                                    "experiment":"wide_joint_10_cases","research_only":True,
-                                    "seed":self.report["seed"]})
+                                    "experiment":"wide_joint_10_cases_base_init","research_only":True,
+                                    "source_epoch":self.report["source_epoch"],
+                                    "initial_checkpoint":self.report["initial_checkpoint"],
+                                    "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
                 self.evaluate_all(model,cases,step)
         self.report.update(complete=True,elapsed_seconds=perf_counter()-started)
         self.save()
