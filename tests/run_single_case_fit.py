@@ -33,7 +33,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 32768, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "trilinear_long_fit", "prior_run": "46249334818-1", "initial_checkpoint": "outputs/regression/runs/46249334818-1/trilinear_70000.pt", "intersection_weight": 0.5, "steps": 24000, "arms": ["trilinear"], "lr": 1e-4, "initial_step": 70000, "sampling": "balanced_weighted", "fresh_optimizer": False, "results": []}
+                       "input_augmentation": False, "experiment": "fourier_offset_ablation", "prior_run": "46251892419-1", "initial_checkpoint": "outputs/regression/runs/46251892419-1/trilinear_94000.pt", "intersection_weight": 0.5, "steps": 12000, "arms": ["trilinear", "fourier"], "lr": 1e-4, "initial_step": 94000, "sampling": "balanced_weighted", "fresh_optimizer": False, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -82,8 +82,15 @@ class SingleCaseExperiment:
         global_feature = cache["global"][:, None].expand(-1, coords.shape[1], -1)
         position_mm = xyz * cache["scale_mm"][:, None, None] * .5
         scaled_position = position_mm / cache["size"][:, None, :].clamp_min(1e-3)
-        raw = model.local_head(torch.cat(
-            (feat, global_feature, xyz, local, scaled_position), dim=-1))
+        features = torch.cat((feat, global_feature, xyz, local, scaled_position), dim=-1)
+        raw = model.local_head(features)
+        if hasattr(model, "offset_fourier"):
+            # 固定频率覆盖全局及细体素尺度；只改变偏移分支。
+            freq = xyz.new_tensor([1., 2., 4., 8., 16., 32., 64.])
+            phase = xyz[..., None] * freq * torch.pi
+            encoding = torch.cat((phase.sin(), phase.cos()), dim=-1).flatten(-2)
+            delta = model.offset_fourier(torch.cat((features, encoding), dim=-1))
+            raw = torch.cat((raw[..., :1], raw[..., 1:4] + delta, raw[..., 4:]), dim=-1)
         return {"fine_logits":raw[...,0],
                 "dual_offsets":torch.sigmoid(raw[...,1:4])*2.0-.5,
                 "intersected_logits":raw[...,4:7]}
@@ -255,8 +262,15 @@ class SingleCaseExperiment:
         self.report.update(initial_epoch=epoch, initial_loss=float(initial_loss))
         for group in opt.param_groups:
             group["lr"] = self.report["lr"]
-        if arm == "trilinear":
-            model.predict_at_coords = MethodType(self.predict_trilinear, model)
+        model.predict_at_coords = MethodType(self.predict_trilinear, model)
+        if arm == "fourier":
+            # 零初始化末层保证加载后的初始预测与对照一致。
+            width = model.local_head[0].in_features + 42
+            model.offset_fourier = torch.nn.Sequential(torch.nn.Linear(width,128),
+                torch.nn.SiLU(), torch.nn.Linear(128,3)).cuda()
+            torch.nn.init.zeros_(model.offset_fourier[-1].weight)
+            torch.nn.init.zeros_(model.offset_fourier[-1].bias)
+            opt.add_param_group({"params": model.offset_fourier.parameters(), "lr": self.report["lr"]})
         self.evaluate(model, f"{arm}_{epoch}", export=True)
         generator = torch.Generator(device="cuda").manual_seed(self.report["seed"] + epoch)
         lc = FDGLossConfig(max_positive_weight=20. if mode.endswith("_weighted") else 1., intersection_weight=self.report["intersection_weight"])
@@ -288,7 +302,8 @@ class SingleCaseExperiment:
                 save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
                     optimizer=opt,loss=float(terms["loss"].detach()),curr_iter=step,
                     extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
-                                "loss_config":asdict(lc),"experiment":"trilinear_long_fit","feature_sampling":arm,
+                                "loss_config":asdict(lc),"experiment":"fourier_offset_ablation","feature_sampling":"trilinear",
+                                "offset_fourier":arm=="fourier","fourier_frequencies":[1,2,4,8,16,32,64] if arm=="fourier" else [],
                                 "initial_checkpoint":self.report["initial_checkpoint"],
                                 "seed":self.report["seed"],"query_count":self.report["query_count"],
                                 "jaw_points":self.report["jaw_points"],"research_only":True},
@@ -310,6 +325,7 @@ class SingleCaseExperiment:
             raise RuntimeError("GPU budget too low")
         torch.cuda.set_per_process_memory_fraction(budget/total,device=0)
         self.report["allocator_budget_mib"]=budget/2**20
+        self.report.update(gpu_free_mib=free/2**20,gpu_total_mib=total/2**20)
         self.report["gpu"]=torch.cuda.get_device_name(0)
         torch.backends.cudnn.benchmark=False
         self.mc=LightFDGConfig()
