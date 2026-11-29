@@ -32,7 +32,7 @@ class SingleCaseExperiment:
                        "research_only": True, "independent_validation": False,
                        "record_index": 147, "fdi": 36, "batch_size": 1,
                        "query_count": 8192, "jaw_points": 4096, "seed": 1024,
-                       "input_augmentation": False, "experiment": "warm_start_long_fit", "prior_run": "46227556687-1", "initial_checkpoint": "outputs/training/fdg-b1-46175537376/last.pt", "steps": 6000, "lr": 1e-4, "sampling": "balanced_weighted", "fresh_optimizer": True, "results": []}
+                       "input_augmentation": False, "experiment": "continued_long_fit", "prior_run": "46230218028-1", "initial_checkpoint": "outputs/regression/runs/46230218028-1/warm_start_06000.pt", "steps": 18000, "lr": 1e-4, "sampling": "balanced_weighted", "fresh_optimizer": False, "results": []}
         self.output.mkdir(parents=True, exist_ok=True)
 
     def save(self):
@@ -200,23 +200,26 @@ class SingleCaseExperiment:
                 "fdg_target_offsets":offsets[None],"fdg_target_intersected":flags[None]}
 
     def fit(self, mode, steps=6000):
-        """保持 A 组采样、损失及网络不变，仅加载原始权重并增加训练步数。"""
+        """继续6000步检查点及优化器，保持采样、损失和网络不变。"""
         set_global_seeds(self.report["seed"])
         model = self.new_model()
         initial = self.project / self.report["initial_checkpoint"]
         if not initial.is_file():
             raise FileNotFoundError(initial)
-        epoch, initial_loss, _ = load_checkpoint(str(initial), model, strict=True, map_location="cpu")
-        if epoch != 100 or not np.isfinite(initial_loss):
-            raise ValueError(f"expected baseline epoch 100, got {epoch}, {initial_loss}")
+        opt = torch.optim.AdamW(model.parameters(),lr=1e-4,weight_decay=.01,betas=(.9,.95))
+        epoch, initial_loss, _ = load_checkpoint(str(initial), model, optimizer=opt, strict=True, map_location="cpu")
+        if epoch != 6000 or not np.isfinite(initial_loss):
+            raise ValueError(f"expected step 6000, got {epoch}, {initial_loss}")
         self.report.update(initial_epoch=epoch, initial_loss=float(initial_loss))
-        self.evaluate(model, "warm_start_0", export=True)
+        self.evaluate(model, "continued_06000", export=True)
         generator = torch.Generator(device="cuda").manual_seed(self.report["seed"])
         lc = FDGLossConfig(max_positive_weight=20. if mode.endswith("_weighted") else 1.)
         loss = CrownFDGLoss(lc).cuda()
-        opt = torch.optim.AdamW(model.parameters(),lr=1e-4,weight_decay=.01,betas=(.9,.95))
+        # 复现前6000步的查询随机流，避免重复同一序列。
+        for _ in range(epoch):
+            self.make_query(mode,generator)
         torch.cuda.reset_peak_memory_stats()
-        for step in range(1,steps+1):
+        for step in range(epoch+1,epoch+steps+1):
             model.train()
             batch = self.make_query(mode,generator)
             opt.zero_grad(set_to_none=True)
@@ -229,18 +232,18 @@ class SingleCaseExperiment:
             terms["loss"].backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
             opt.step()
-            if step == 1 or step % 100 == 0 or step == steps:
+            if step == 1 or step % 100 == 0 or step == epoch+steps:
                 self.emit({"mode":mode,"step":step,
                            "positive_fraction":float(batch["fine_active"].mean()),
                            "losses":{k:float(v.detach()) for k,v in terms.items() if v.numel()==1},
                            "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
                            "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20})
-            if step % 500 == 0 or step == steps:
-                label = f"warm_start_{step:05d}"
+            if step % 2000 == 0 or step == epoch+steps:
+                label = f"continued_{step:05d}"
                 save_checkpoint(save_path=str(self.output/(label+".pt")),network=model,
                     optimizer=opt,loss=float(terms["loss"].detach()),curr_iter=step,
                     extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
-                                "loss_config":asdict(lc),"experiment":"warm_start_long_fit",
+                                "loss_config":asdict(lc),"experiment":"continued_long_fit",
                                 "initial_checkpoint":self.report["initial_checkpoint"],
                                 "seed":self.report["seed"],"query_count":self.report["query_count"],
                                 "jaw_points":self.report["jaw_points"],"research_only":True},
@@ -257,7 +260,7 @@ class SingleCaseExperiment:
         if index not in originals:
             raise ValueError("original record missing")
         free,total = torch.cuda.mem_get_info()
-        budget = min(6*2**30,int(.7*free))
+        budget = max(0, free - max(512*2**20, int(.05*total)))
         if budget<2**30:
             raise RuntimeError("GPU budget too low")
         torch.cuda.set_per_process_memory_fraction(budget/total,device=0)
