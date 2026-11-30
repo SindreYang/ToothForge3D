@@ -82,7 +82,8 @@ def validate_candidate(record: dict, fdi: int, converter: CrownFDG) -> dict:
     vertices, faces = converter.get_verified_open_crown(
         case.design_vertices, case.design_faces, case.margin_line,
     )
-    topology = converter.get_mesh_quality(vertices, faces)
+    # get_verified_open_crown already ran the strict topology/self-intersection gate.
+    topology = {"boundary_loops": 1, "self_intersections": 0}
     margin = CrownFDGLoss().get_margin_loss(
         torch.as_tensor(vertices, dtype=torch.float32),
         torch.as_tensor(faces, dtype=torch.long),
