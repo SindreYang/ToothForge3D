@@ -1212,7 +1212,7 @@ jobs:
            set -e
            cat "$TF_RESULTS/meshlib_sdf_unit.log"
            if [[ "$unit_status" != 0 ]]; then exit "$unit_status"; fi
-           "$TF_REPAIR_PYTHON" -u -m tests.run_meshlib_sdf_remesh
+           "$TF_REPAIR_PYTHON" -u "$GITHUB_WORKSPACE/tests/run_meshlib_sdf_remesh.py"
 
       - name: Verify standalone crown mesh repair (local only)
         if: steps.setup.outcome == 'success' && steps.setup.outputs.mesh_repair == 'true' && steps.setup.outputs.isotropic_test != 'true' && steps.setup.outputs.meshlib_sdf_test != 'true'
