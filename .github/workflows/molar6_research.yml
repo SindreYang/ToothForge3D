@@ -1,0 +1,73 @@
+name: First molar specialist research
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: toothforge-wsl2-real-regression
+  cancel-in-progress: false
+
+jobs:
+  molar6:
+    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/molar6-specialist') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/molar6-specialist'))
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 240
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      MPLBACKEND: Agg
+      GIT_TERMINAL_PROMPT: "0"
+      SINDRE_SHA: 5c872863b8ae96464a8924356cac12337db1445c
+      LOCAL_PROJECT: ${{ vars.TOOTHFORGE_LOCAL_PROJECT }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify existing WSL2 environment and fixed dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="${LOCAL_PROJECT:-/home/sindre/project/ToothForge3D}"
+          python="$project/.venv/bin/python"
+          snapshot="$project/outputs/regression/dependencies/$SINDRE_SHA"
+          results="$project/outputs/regression/runs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          mkdir -p "$results"
+          test -x "$python"
+          grep -qi microsoft /proc/sys/kernel/osrelease
+          test "$(cat "$snapshot/.source-sha")" = "$SINDRE_SHA"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$snapshot${PYTHONPATH:+:$PYTHONPATH}"
+          export SINDRE_SNAPSHOT="$snapshot"
+          "$python" -c 'import os,pathlib,torch,sindre; from sindre.utils3d import DentalArchFrame; assert pathlib.Path(sindre.__file__).resolve().is_relative_to(pathlib.Path(os.environ["SINDRE_SNAPSHOT"]).resolve()); assert torch.cuda.is_available(); print("GPU:",torch.cuda.get_device_name(0))'
+          {
+            echo "TF_PROJECT=$project"
+            echo "TF_PYTHON=$python"
+            echo "TF_RESULTS=$results"
+            echo "PYTHONPATH=$PYTHONPATH"
+          } >> "$GITHUB_ENV"
+      - name: Compile specialist research script
+        shell: bash
+        run: |
+          "$TF_PYTHON" -m py_compile tests/run_molar6.py
+      - name: Select real molars, establish margin-fit priors and train (local only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          # Only aggregate events leave the host. Raw data, detailed exceptions and all outputs stay local.
+          set +e
+          "$TF_PYTHON" -u -m tests.run_molar6 > "$TF_RESULTS/molar6.log" 2>&1
+          status=$?
+          set -e
+          grep '^MOLAR6 ' "$TF_RESULTS/molar6.log" || true
+          if [[ "$status" != 0 ]]; then
+            echo "::error::First-molar experiment stopped; inspect local molar6.log and aggregate events."
+          fi
+          exit "$status"
