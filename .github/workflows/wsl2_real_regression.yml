@@ -16,7 +16,7 @@ concurrency:
 jobs:
   real-regression:
     # Only this trusted internal branch (never fork PRs).
-    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'feat/scan-only-fdg-pipeline' || github.head_ref == 'feat/fdg-single-case-fit')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'feat/scan-only-fdg-pipeline' || github.head_ref == 'feat/fdg-single-case-fit' || github.head_ref == 'feat/meshlib-sdf-tooth-crown-test')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 1440
     env:
@@ -24,7 +24,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
       MPLBACKEND: Agg
       GIT_TERMINAL_PROMPT: "0"
-      SINDRE_SHA: 5c872863b8ae96464a8924356cac12337db1445c
+      SINDRE_SHA: 411053608c1db75b993e47397eb0f8d313ba9ec0
       LOCAL_PROJECT: ${{ vars.TOOTHFORGE_LOCAL_PROJECT }}
       LOCAL_SINDRE: ${{ vars.SINDREPY_LOCAL_PROJECT }}
     steps:
@@ -131,6 +131,25 @@ jobs:
           if git log -1 --format=%B | grep -Fxq '[isotropic-test]'; then
             isotropic_test=true
           fi
+          meshlib_sdf_test=false
+          if git log -1 --format=%B | grep -Fxq '[meshlib-sdf-test]'; then
+            meshlib_sdf_test=true
+            mesh_repair=true
+            isotropic_test=false
+            model_only=true
+            single_case_only=true
+            persist_only=false
+            diagnostic_only=false
+            prior_selection=false
+            template_validation=false
+            fdg_diagnosis=false
+            loss_only=false
+            train_only=false
+            infer_only=false
+            formal_only=false
+            reconstruct_only=false
+          fi
+          echo "meshlib_sdf_test=$meshlib_sdf_test" >> "$GITHUB_OUTPUT"
           echo "isotropic_test=$isotropic_test" >> "$GITHUB_OUTPUT"
           echo "mesh_repair=$mesh_repair" >> "$GITHUB_OUTPUT"
           echo "fdg_diagnosis=$fdg_diagnosis" >> "$GITHUB_OUTPUT"
@@ -163,7 +182,11 @@ jobs:
           fi
           if [[ -d "$dep/sindre" ]] && git -C "$dep" rev-parse --git-dir >/dev/null 2>&1; then
             if ! git -C "$dep" cat-file -e "$SINDRE_SHA^{commit}" 2>/dev/null; then
-              git -C "$dep" fetch --no-tags origin refs/heads/feat/scan-only-arch-frame >>"$results/setup.log" 2>&1 || { echo "::error::Cannot fetch SindrePy PR #73 with existing runner credentials."; exit 1; }
+              git -C "$dep" fetch --no-tags origin refs/heads/feat/meshlib-bvh-sdf-remesh >>"$results/setup.log" 2>&1 || { echo "::error::Cannot fetch the MeshLib SindrePy branch with existing runner credentials."; exit 1; }
+            fi
+            if ! git -C "$dep" cat-file -e "$SINDRE_SHA^{commit}" 2>/dev/null; then
+              echo "::error::Pinned SindrePy commit is unavailable after fetching the MeshLib branch."
+              exit 1
             fi
             git -C "$dep" archive "$SINDRE_SHA" | tar -xf - -C "$snapshot"
           else
@@ -185,7 +208,7 @@ jobs:
           fi
           export PYTHONPATH="$GITHUB_WORKSPACE:$snapshot${PYTHONPATH:+:$PYTHONPATH}"
           export SINDRE_SNAPSHOT="$snapshot"
-          "$python" -c 'import sys, pathlib, os, torch, sindre; from sindre.utils3d import DentalArchFrame; assert pathlib.Path(sindre.__file__).resolve().is_relative_to(pathlib.Path(os.environ["SINDRE_SNAPSHOT"]).resolve()), "SindrePy import is not the pinned snapshot"; print("Python", sys.version.split()[0], "PyTorch", torch.__version__, "CUDA available:", torch.cuda.is_available()); assert torch.cuda.is_available(), "CUDA unavailable in existing WSL2 venv"; print("GPU:", torch.cuda.get_device_name(0))'
+          "$python" -c 'import sys, pathlib, os, torch, sindre; from sindre.utils3d import remesh_by_meshlib_bvh; assert callable(remesh_by_meshlib_bvh); assert pathlib.Path(sindre.__file__).resolve().is_relative_to(pathlib.Path(os.environ["SINDRE_SNAPSHOT"]).resolve()), "SindrePy import is not the pinned snapshot"; print("Python", sys.version.split()[0], "PyTorch", torch.__version__, "CUDA available:", torch.cuda.is_available()); assert torch.cuda.is_available(), "CUDA unavailable in existing WSL2 venv"; print("GPU:", torch.cuda.get_device_name(0))'
           {
             echo "TF_PROJECT=$project"
             echo "TF_CASE_CACHE=$root/case_cache"
@@ -1178,8 +1201,19 @@ jobs:
           assert torch.cuda.is_available()
           PY
           echo "TF_REPAIR_PYTHON=$repair_env/bin/python" >> "$GITHUB_ENV"
+       - name: Run MeshLib BVH dense SDF on FDI 36 decoded crown (local only)
+         if: steps.setup.outcome == 'success' && steps.setup.outputs.meshlib_sdf_test == 'true'
+         shell: bash
+         run: |
+           set -euo pipefail
+           "$TF_REPAIR_PYTHON" -m pytest -q --tb=short "$SINDRE_SNAPSHOT/test/test_meshlib_bvh_remesh.py" >"$TF_RESULTS/meshlib_sdf_unit.log" 2>&1
+           unit_status=$?
+           cat "$TF_RESULTS/meshlib_sdf_unit.log"
+           if [[ "$unit_status" != 0 ]]; then exit "$unit_status"; fi
+           "$TF_REPAIR_PYTHON" -u -m tests.run_meshlib_sdf_remesh
+
       - name: Verify standalone crown mesh repair (local only)
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.mesh_repair == 'true' && steps.setup.outputs.isotropic_test != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.mesh_repair == 'true' && steps.setup.outputs.isotropic_test != 'true' && steps.setup.outputs.meshlib_sdf_test != 'true'
         shell: bash
         run: |
           set -euo pipefail
