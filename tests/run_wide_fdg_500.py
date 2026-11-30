@@ -98,11 +98,11 @@ class MultiCaseExperiment:
         self.report = {
             "stage":"multi_case_fit","experiment":"wide_joint_100_cases_500_epochs",
             "research_only":True,"complete":False,"seed":1024,
-            "initial_checkpoint":"outputs/training/fdg-b1-46175537376/last.pt",
-            "source_epoch":100,"initialization":"original_multicase_base_zero_residual_outputs",
+            "initial_checkpoint":None,
+            "source_epoch":0,"initialization":"fresh_to_prevent_holdout_leakage",
             "comparison_run":"46272975062-1","query_seed":155024,
-            "manifest":"outputs/regression/runs/46266675204-1/multi_case_manifest.json",
-            "initial_step":0,"epochs":500,"steps":1000000,"samples_per_group":20,"batch_size":1,"query_count":32768,
+            "manifest":"outputs/regression/runs/46397310169-2/molar6/augmented_manifest.json",
+            "initial_step":0,"epochs":500,"steps":1820000,"samples_per_group":20,"batch_size":1,"query_count":32768,
             "jaw_points":4096,"head_lr":3e-4,"backbone_lr":3e-5,"precision":"float32",
             "augment":True,"coarse_threshold":.5,"fine_threshold":.5,
             "offset_weight":1.,"normal_weight":.1,"size_prior_weight":.4,
@@ -466,6 +466,23 @@ class MultiCaseExperiment:
         condition["view_features"] = torch.load(root/view_file,map_location="cpu",weights_only=True)
         return {**base,"sample":{**base["sample"],**condition}}
 
+    @torch.no_grad()
+    def evaluate_molar_conditions(self, model, entries, step, load_case):
+        model.eval()
+        from collections import defaultdict
+        rows = defaultdict(list)
+        for entry in entries:
+            case = load_case(self,entry,evaluation=True)
+            item = self.evaluate_case(model,case,step)
+            rows[entry["mode"]].append(item)
+        for mode, items in rows.items():
+            meshes=[x["mesh"] for x in items if "surface_p95_mm" in x.get("mesh",{})]
+            self.emit({"event":"molar6_holdout_summary","mode":mode,"step":step,"cases":len(items),
+                       "mean_iou":float(np.mean([x.get("iou",0.) for x in items])),
+                       "decoded_cases":len(meshes),"topology_pass_count":sum(bool(x.get("topology_pass")) for x in meshes),
+                       "surface_p95_mm":float(np.mean([x["surface_p95_mm"] for x in meshes])) if meshes else None})
+        model.train()
+
     def run(self):
         set_global_seeds(self.report["seed"])
         free,total = torch.cuda.mem_get_info()
@@ -476,95 +493,31 @@ class MultiCaseExperiment:
         self.report.update(gpu=torch.cuda.get_device_name(0),gpu_free_mib=free/2**20,
                            gpu_total_mib=total/2**20,allocator_budget_mib=budget/2**20)
         torch.backends.cudnn.benchmark=False
-        gate = ModelRegression(self.project,self.source,self.output)
-        originals = set(gate.check_data())
-        manifest = json.loads((self.project/self.report["manifest"]).read_text())
-        ds = FDGDataset(gate.database,resolution=self.mc.resolution,coarse_resolution=self.mc.coarse_resolution,
-                        padding_ratio=self.mc.padding_ratio,query_count=self.report["query_count"],
-                        jaw_points=self.report["jaw_points"],augment=False,seed=self.report["seed"])
-        cases = []
-        try:
-            groups = ds.get_source_groups()
-            unique = sorted(set(groups))
-            order = torch.randperm(len(unique),generator=torch.Generator().manual_seed(1024)).tolist()
-            val = {unique[i] for i in order[:max(1,min(len(unique)-1,round(len(unique)*.1)))]}
-            # 保留第19轮的病例及验证组，按固定种子扩展训练组。
-            selected_groups = {entry["source_group"] for entries in manifest.values() if isinstance(entries,list) for entry in entries if isinstance(entry,dict) and "source_group" in entry}
-            candidates = sorted(originals)
-            rng_select = np.random.default_rng(self.report["seed"])
-            for idx in rng_select.permutation(candidates):
-                if len(manifest["train"]) >= 100:
-                    break
-                idx = int(idx)
-                group = groups[idx]
-                if group in val or group in selected_groups:
-                    continue
-                row = ds.reader[idx]
-                if int(row["variant_index"]) != 0:
-                    continue
-                manifest["train"].append({"record_index":idx,"source_group":group,"fdi":int(row["source_fdi"])})
-                selected_groups.add(group)
-            for idx in candidates:
-                group = groups[idx]
-                if group not in val or group in selected_groups:
-                    continue
-                row = ds.reader[idx]
-                if int(row["variant_index"]) != 0:
-                    continue
-                manifest["holdout"].append({"record_index":idx,"source_group":group,"fdi":int(row["source_fdi"])})
-                selected_groups.add(group)
-            (self.output/"multi_case_manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
-            seen = set()
-            for split,count in (("train",100),("holdout",len(val))):
-                if len(manifest[split])!=count:
-                    raise ValueError("invalid manifest size")
-                for slot,entry in enumerate(manifest[split]):
-                    idx = int(entry["record_index"])
-                    row = ds.reader[idx]
-                    group = groups[idx]
-                    if (idx not in originals or group!=entry["source_group"] or group in seen
-                        or (group in val)!=(split=="holdout") or int(row["variant_index"])!=0
-                        or int(row["source_fdi"])!=entry["fdi"]):
-                        raise ValueError("manifest source group/variant mismatch")
-                    seen.add(group)
-                    cases.append({"split":split,"slot":slot,"fdi":int(entry["fdi"]),"record_index":idx,
-                                  "sample":ds[idx],"vertices":np.asarray(row["target_vertices"]).copy(),
-                                  "faces":np.asarray(row["target_faces"]).copy()})
-        finally:
-            ds.close()
+        from tests.molar6_fdg_data import prepare_molar6, load_molar6_case
+        cases,bank,held = prepare_molar6(self)
+        self.report.update(experiment="molar6_wide_fdg_500",steps=len(bank)*500,
+                           train_groups=200,holdout_groups=20,train_conditions=len(bank),
+                           holdout_conditions=len(held),initialization="fresh_to_prevent_holdout_leakage")
+        self.save()
         train = [x for x in cases if x["split"]=="train"]
-        bank = self.prepare_augmented_bank(ds,train)
-        ds.close()
-        if len(bank)!=2000:
-            raise ValueError("expected exactly 2000 prepared training samples")
-        for case in train:
-            self.prepare_case(case)
+        monitor_entries = [x for x in held if x["mode"] in
+                           ("full","line_only","line_sparse","line_noise","radius_8","missing_neighbor","preparation_only")]
         self.emit({"event":"manifest_verified","train_cases":len(train),"holdout_cases":len(cases)-len(train),
-                   "group_overlap":0,"train_fdi":[x["fdi"] for x in train],
-                   "holdout_fdi":[x["fdi"] for x in cases if x["split"]=="holdout"]})
-        sample = train[0]["sample"]
+                   "train_conditions":len(bank),"holdout_conditions":len(held),"group_overlap":0})
+        sample = load_molar6_case(self,train[0])["sample"]
         base = create_light_fdg_model(image_dim=sample["view_features"].shape[-1],
                    margin_points=sample["margin_line"].shape[0],config=self.mc)
-        # 原100轮权重严格加载到旧结构，再复制全部同名参数；仅新增残差头允许缺失。
-        source_epoch,initial_loss,_ = load_checkpoint(
-            str(self.project/self.report["initial_checkpoint"]),base,strict=True,map_location="cpu")
-        if source_epoch!=self.report["source_epoch"] or not np.isfinite(initial_loss):
-            raise ValueError(f"wrong original checkpoint: {source_epoch}")
         model = WideFDGModel(base.condition_encoder,self.mc)
         missing,unexpected = model.load_state_dict(base.state_dict(),strict=False)
         prefixes = ("offset_fourier.","offset_capacity.","class_capacity.")
         expected = {k for k in model.state_dict() if k.startswith(prefixes)}
         if set(missing)!=expected or unexpected:
-            raise RuntimeError(f"unexpected checkpoint difference: {missing}, {unexpected}")
-        for head in (model.offset_fourier,model.offset_capacity,model.class_capacity):
-            if bool(head[-1].weight.count_nonzero()) or bool(head[-1].bias.count_nonzero()):
-                raise RuntimeError("new residual output must start at zero")
+            raise RuntimeError("unexpected WideFDG architecture difference")
         del base
         model = model.cuda()
-        epoch = self.report["initial_step"]
-        self.emit({"event":"initialization_verified","source_epoch":source_epoch,
-                   "base_checkpoint_strict":True,"new_residual_only_missing":len(missing),
-                   "zero_residual_outputs":True,"comparison_run":self.report["comparison_run"]})
+        epoch = 0
+        self.emit({"event":"initialization_verified","model":"WideFDGModel",
+                   "fresh_initialization":True,"no_prior_training_group_leakage":True})
         heads,backbone = [],[]
         for name,p in model.named_parameters():
             (heads if name.startswith(("offset_fourier.","offset_capacity.","class_capacity.","coarse_head.","local_head.")) else backbone).append(p)
@@ -572,10 +525,10 @@ class MultiCaseExperiment:
                                  {"params":heads,"lr":self.report["head_lr"]}],weight_decay=.01,betas=(.9,.95))
         generator = torch.Generator(device="cuda").manual_seed(self.report["query_seed"])
         rng = np.random.default_rng(self.report["seed"])
-        self.report.update(initial_loss=float(initial_loss),model_parameters=sum(p.numel() for p in model.parameters()),
+        self.report.update(model_parameters=sum(p.numel() for p in model.parameters()),
                            trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
-        monitor = train[:10]+[x for x in cases if x["split"]=="holdout"]
-        resume_dir = self.project/"outputs"/"training"/("wide-fdg-aug500-"+os.environ.get("GITHUB_RUN_ID",self.output.name))
+        monitor = [load_molar6_case(self,e,evaluation=True) for e in train[:10]+[x for x in cases if x["split"]=="holdout"]]
+        resume_dir = self.project/"outputs"/"training"/("molar6-wide-fdg-aug500-"+os.environ.get("GITHUB_RUN_ID",self.output.name))
         resume_dir.mkdir(parents=True,exist_ok=True)
         resume_file = resume_dir/"resume.pt"
         start_step = 0
@@ -589,7 +542,7 @@ class MultiCaseExperiment:
             del state
             self.emit({"event":"resume","step":start_step,"epoch":start_step//len(bank)})
         self.evaluate_all(model,monitor,start_step)
-        self.evaluate_degraded(model,monitor,start_step)
+        self.evaluate_molar_conditions(model,monitor_entries,start_step,load_molar6_case)
         torch.cuda.reset_peak_memory_stats()
         started = perf_counter()
         accum = {}
@@ -601,7 +554,7 @@ class MultiCaseExperiment:
                 set_global_seeds(epoch_seed)
                 generator.manual_seed(self.report["query_seed"] + (step-1)//len(bank))
                 order = np.random.default_rng(epoch_seed).permutation(len(bank))
-            case = self.load_augmented_case(train,bank[int(order[i])])
+            case = load_molar6_case(self,bank[int(order[i])])
             self.activate(case)
             opt.zero_grad(set_to_none=True)
             loss,terms = self.loss(model,generator)
@@ -629,12 +582,11 @@ class MultiCaseExperiment:
                                     "model_class":"WideFDGModel","feature_sampling":"trilinear",
                                     "offset_fourier":True,"offset_capacity":True,"class_capacity":True,
                                     "wide_hidden":256,"wide_layers":4,"class_hidden":256,"class_layers":4,
-                                    "experiment":"wide_joint_100_cases_base_init","research_only":True,
-                                    "source_epoch":self.report["source_epoch"],
-                                    "initial_checkpoint":self.report["initial_checkpoint"],
+                                    "experiment":"molar6_wide_fdg_500","research_only":True,
+                                    "source_epoch":0,
                                     "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
-                self.evaluate_all(model,cases if step==self.report["steps"] else monitor,step)
-                self.evaluate_degraded(model,monitor,step)
+                self.evaluate_all(model,monitor,step)
+                self.evaluate_molar_conditions(model,held if step==self.report["steps"] else monitor_entries,step,load_molar6_case)
         self.report.update(complete=True,completed_epochs=(step-epoch)//len(bank),elapsed_seconds=perf_counter()-started)
         self.save()
 
