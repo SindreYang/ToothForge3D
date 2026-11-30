@@ -1,0 +1,116 @@
+name: MeshLib SDF crown regression
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: toothforge-meshlib-sdf-crown
+  cancel-in-progress: false
+
+jobs:
+  real-regression:
+    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/meshlib-sdf-tooth-crown-test-main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 180
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      MPLBACKEND: Agg
+      GIT_TERMINAL_PROMPT: "0"
+      SINDRE_SHA: 411053608c1db75b993e47397eb0f8d313ba9ec0
+      LOCAL_PROJECT: ${{ vars.TOOTHFORGE_LOCAL_PROJECT }}
+      LOCAL_SINDRE: ${{ vars.SINDREPY_LOCAL_PROJECT }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Reuse local WSL2 project and pin SindrePy source
+        id: setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="${LOCAL_PROJECT:-/home/sindre/project/ToothForge3D}"
+          python="$project/.venv/bin/python"
+          root="$project/outputs/regression"
+          results="$root/runs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          mkdir -p "$results"
+          if [[ ! -x "$python" ]]; then
+            echo "::error::Existing ToothForge3D Python environment is unavailable: $python"
+            exit 1
+          fi
+          dep="${LOCAL_SINDRE:-$(dirname "$project")/SindrePy}"
+          snapshot="$RUNNER_TEMP/toothforge-meshlib-sindre-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$snapshot"
+          if [[ ! -d "$dep/sindre" ]] || ! git -C "$dep" rev-parse --git-dir >/dev/null 2>&1; then
+            echo "::error::Private local SindrePy clone is unavailable: $dep"
+            exit 1
+          fi
+          if ! git -C "$dep" cat-file -e "$SINDRE_SHA^{commit}" 2>/dev/null; then
+            git -C "$dep" fetch --no-tags origin refs/heads/feat/meshlib-bvh-sdf-remesh
+          fi
+          if ! git -C "$dep" cat-file -e "$SINDRE_SHA^{commit}" 2>/dev/null; then
+            echo "::error::Pinned SindrePy commit is unavailable after fetch."
+            exit 1
+          fi
+          git -C "$dep" archive "$SINDRE_SHA" | tar -xf - -C "$snapshot"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$snapshot${PYTHONPATH:+:$PYTHONPATH}"
+          export SINDRE_SNAPSHOT="$snapshot"
+          "$python" -c 'import os, pathlib, sindre; from sindre.utils3d import remesh_by_meshlib_bvh; assert callable(remesh_by_meshlib_bvh); assert pathlib.Path(sindre.__file__).resolve().is_relative_to(pathlib.Path(os.environ["SINDRE_SNAPSHOT"]).resolve()); print("Pinned SindrePy:", sindre.__file__)'
+          {
+            echo "TF_PROJECT=$project"
+            echo "TF_PYTHON=$python"
+            echo "TF_RESULTS=$results"
+            echo "SINDRE_SNAPSHOT=$snapshot"
+            echo "PYTHONPATH=$PYTHONPATH"
+          } >> "$GITHUB_ENV"
+          echo "project=$project" >> "$GITHUB_OUTPUT"
+          echo "results=$results" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare isolated local Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          repair_env="$TF_PROJECT/outputs/regression/dependencies/meshlib-sdf-py312-v1"
+          mkdir -p "$(dirname "$repair_env")"
+          if [[ ! -x "$repair_env/bin/python" ]]; then
+            if command -v uv >/dev/null; then
+              uv venv --python "$TF_PYTHON" "$repair_env"
+            else
+              "$TF_PYTHON" -m venv "$repair_env"
+            fi
+          fi
+          base_site="$("$TF_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          repair_site="$("$repair_env/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          printf '%s\n' "$base_site" > "$repair_site/toothforge-base.pth"
+          "$repair_env/bin/python" -c 'import meshlib, numpy, scipy, trimesh, pytest; from vedo import Plotter; from sindre.utils3d import remesh_by_meshlib_bvh; print("MeshLib, Vedo, SciPy, Trimesh and pytest ready")'
+          echo "TF_REPAIR_PYTHON=$repair_env/bin/python" >> "$GITHUB_ENV"
+
+      - name: Run synthetic remeshing regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_REPAIR_PYTHON" -m pytest -q --tb=short "$SINDRE_SNAPSHOT/test/test_meshlib_bvh_remesh.py"
+
+      - name: Compare real FDI 36 decoded crown and save local renders
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_REPAIR_PYTHON" -u "$GITHUB_WORKSPACE/tests/run_meshlib_sdf_remesh.py"
+
+      - name: Report local-only output location
+        if: always()
+        shell: bash
+        run: |
+          echo "MeshLib SDF results remain on the local WSL2 host:"
+          echo "$TF_RESULTS/meshlib_sdf"
+          echo "No meshes, renders, weights or case data are uploaded as workflow artifacts."
