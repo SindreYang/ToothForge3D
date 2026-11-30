@@ -279,8 +279,9 @@ def main() -> None:
         )
         existing = SindreMesh([fixed_v, fixed_f])
         detail = {
-            key: value for key, value in detail.items()
-            if key not in ("attempts", "debug_meshes")
+            key: value.item() if isinstance(value, np.generic) else value
+            for key, value in detail.items()
+            if isinstance(value, (str, bool, int, float, np.integer, np.floating))
         }
         detail["elapsed_seconds"] = round(perf_counter() - started, 3)
         record("existing_repair", existing, detail)
@@ -298,21 +299,37 @@ def main() -> None:
     for voxel in (0.08, 0.05):
         label = f"meshlib_{voxel:.2f}mm"
         started = perf_counter()
-        vertices, faces, diagnostics = remesh_by_meshlib_bvh(
-            source.vertices,
-            source.faces,
-            voxel_size=voxel,
-            max_voxels=8_000_000,
-            padding_voxels=4,
-            margin_line=margin,
-            margin_tolerance=0.25,
-            orientation_reference=reference,
-            use_cuda=False,
-            return_diagnostics=True,
-        )
-        diagnostics["elapsed_seconds_total"] = round(perf_counter() - started, 3)
-        result = SindreMesh([vertices, faces])
-        record(label, result, diagnostics)
+        try:
+            vertices, faces, diagnostics = remesh_by_meshlib_bvh(
+                source.vertices,
+                source.faces,
+                voxel_size=voxel,
+                max_voxels=8_000_000,
+                padding_voxels=4,
+                margin_line=margin,
+                margin_tolerance=0.25,
+                orientation_reference=reference,
+                use_cuda=False,
+                return_diagnostics=True,
+            )
+            diagnostics["elapsed_seconds_total"] = round(perf_counter() - started, 3)
+            result = SindreMesh([vertices, faces])
+            record(label, result, diagnostics)
+        except Exception as exc:
+            report["results"].append({
+                "label": label,
+                "error": str(exc),
+                "elapsed_seconds": round(perf_counter() - started, 3),
+            })
+            (output / "report.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False),
+                encoding="utf-8",
+            )
+            print(json.dumps({
+                "event": "meshlib_sdf_method_error",
+                "label": label,
+                "error": str(exc),
+            }, ensure_ascii=False), flush=True)
 
     report["complete"] = True
     (output / "report.json").write_text(
