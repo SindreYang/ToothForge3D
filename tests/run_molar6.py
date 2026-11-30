@@ -22,6 +22,7 @@ from scipy.spatial import cKDTree
 from sindre.lmdb import Reader
 from sindre.utils3d.sindremesh import SindreMesh
 from process import DentalCase
+from process.process import normalize_record
 from process.extract_simple import get_target_fdi
 from src.utils import CrownFDG, FDGConfig, _validate_training_frame
 
@@ -120,7 +121,7 @@ def source_selection(source, out, converter):
                 break
             if all(counts[(f, "train")] >= TRAIN_PER_FDI and counts[(f, "val")] >= VAL_PER_FDI for f in FDIS):
                 break
-            raw = reader[int(index)]
+            raw = normalize_record(reader[int(index)])
             try:
                 fdi = get_target_fdi(raw, int(index))
             except (ValueError, TypeError, KeyError):
@@ -149,6 +150,7 @@ def source_selection(source, out, converter):
                 if mesh_key in seen_meshes:
                     rejected["duplicate_mesh"] += 1
                     continue
+                margin_explicit = raw.get("margin_line",design.get("margin_line")) is not None
                 case = DentalCase(raw)
                 sample = case.get_condition(num_points=2048, crop_mode="full", tooth_dropout=0.,
                                             rng=random.Random(SEED+int(index)), render_views=False,
@@ -182,7 +184,8 @@ def source_selection(source, out, converter):
                 records.append({"path": str(path), "fdi": fdi, "split": split,
                                 "source_index": int(index), "group": group, "mesh_digest": mesh_key,
                                 "descriptor": np.r_[np.ptp(margin, axis=0), np.ptp(v, axis=0)].tolist(),
-                                "vertex_count": len(v), "scan_count": len(scan)})
+                                "vertex_count": len(v), "scan_count": len(scan),
+                                "margin_explicit": margin_explicit})
                 counts[(fdi, split)] += 1
                 seen_groups.add(group)
                 seen_meshes.add(mesh_key)
@@ -197,7 +200,9 @@ def source_selection(source, out, converter):
     emit(event="selection_complete", counts={str(f): {s:counts[(f,s)] for s in ("train","val")} for f in FDIS},
          rejected=dict(rejected), seconds=round(perf_counter()-started,1),
          group_overlap=0, duplicate_mesh_overlap=0,
-         requested_train=200, actual_train=sum(x["split"]=="train" for x in records))
+         requested_train=200, actual_train=sum(x["split"]=="train" for x in records),
+         explicit_margin_cases=sum(x["margin_explicit"] for x in records),
+         derived_margin_cases=sum(not x["margin_explicit"] for x in records))
     # 数据不足时允许短研究训练，但各牙位至少10训练/3独立监测例。
     if any(counts[(f, "train")] < 10 or counts[(f, "val")] < 3 for f in FDIS):
         raise ValueError("insufficient qualified distinct-order molars per FDI")
@@ -493,6 +498,23 @@ def main():
             break
     model.load_state_dict(torch.load(out/"best.pt",map_location="cuda",weights_only=True)["model"],strict=True)
     evaluate(model,val,priors,out,"best",strict=True)
+    # 真实无设计冠入口，分别验收四牙位的坐标恢复和输出门禁。
+    infer_ok=Counter()
+    with Reader(str(source)) as reader:
+        for row in val:
+            raw=normalize_record(reader[row["source_index"]])
+            original=DentalCase(raw)
+            inputs={k:v for k,v in raw.items() if k not in ("design_mesh","size_mm","view_features","view_mask","view_scale_mm")}
+            inputs.update(target_fdi=row["fdi"],margin_line=original.margin_source_points)
+            try:
+                prediction=infer(inputs,out)
+                SindreMesh([prediction["vertices"],prediction["faces"]]).save(str(out/f"world_{row['fdi']}_{infer_ok[row['fdi']]:02d}.ply"))
+                infer_ok[row["fdi"]]+=1
+            except (ValueError,RuntimeError,TypeError,KeyError):
+                pass
+    emit(event="scan_only_inference",passed=sum(infer_ok.values()),tested=len(val),
+         by_fdi={str(f):infer_ok[f] for f in FDIS},
+         explicit_margin_cases=sum(r["margin_explicit"] for r in val))
     emit(event="complete",train_cases=len(train),val_cases=len(val),steps=step,best_step=best_step,
          prior_chamfer_rms_mm=baseline,best_chamfer_rms_mm=best,seconds=round(perf_counter()-started,2),
          research_only=True,output=str(out))
