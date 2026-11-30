@@ -142,14 +142,15 @@ class MultiCaseExperiment:
         self.project,self.source,self.output = project,source,output
         self.output.mkdir(parents=True,exist_ok=True)
         self.report = {
-            "stage":"spatial_condition_ablation","experiment":"spatial_offset_logit_ablation",
+            "stage":"spatial_condition_ablation","experiment":"spatial_condition_augmentation",
             "research_only":True,"complete":False,"seed":1024,
-            "initial_checkpoint":"outputs/regression/runs/46326170083-1/intersection_recall_58000.pt",
-            "initial_step":58000,"steps":12000,"batch_size":1,"query_count":32768,
+            "initial_checkpoint":"outputs/regression/runs/46289688525-1/spatial_fusion_14000.pt",
+            "initial_step":14000,"steps":12000,"batch_size":1,"query_count":32768,
             "jaw_points":4096,"head_lr":3e-4,"backbone_lr":3e-5,"precision":"float32",
             "query_seed":155024,"augment":False,"coarse_threshold":.5,"fine_threshold":.5,
             "manifest":"outputs/regression/runs/46278601185-1/multi_case_manifest.json",
-            "arms":["offset_control","offset_logit"],"offset_logit_weight":.25,"results":[]}
+            "arms":["augmentation_control","condition_augmentation"],"offset_logit_weight":0.,
+            "variant_probability":.25,"results":[]}
         self.mc = LightFDGConfig()
         self.converter = CrownFDG(FDGConfig(resolution=self.mc.resolution,padding_ratio=self.mc.padding_ratio))
 
@@ -303,11 +304,13 @@ class MultiCaseExperiment:
         cpu = FDGDataset.collate([self.sample])
         self.batch = {k:(v if isinstance(v,list) or k in ("fdg_center_mm","fdg_scale_mm") else v.cuda())
                       for k,v in cpu.items()}
-        self.batch["size_known"].fill_(False)
+        explicit_variant = bool(case.get("variant",False))
+        self.batch["size_known"].fill_(explicit_variant)
         keys = ("view_features","jaw","target_position","margin_line","jaw_points","jaw_labels",
                 "jaw_present","view_mask","view_scale_mm","size","size_known")
         self.condition = {k:self.batch[k] for k in keys}
-        self.condition["size"] = torch.zeros_like(self.condition["size"])
+        if not explicit_variant:
+            self.condition["size"] = torch.zeros_like(self.condition["size"])
         self.condition["spatial_map"] = case["spatial_map"].cuda()
         self.gt = self.sample["fdg_coords"].cuda()
         self.offsets = self.sample["fdg_offsets"].cuda()
@@ -394,9 +397,10 @@ class MultiCaseExperiment:
         target_probability = target_probability.clamp(0.,1.)
         offset_logit_loss = (F.binary_cross_entropy_with_logits(
             raw_offset,target_probability,reduction="none")*valid).sum()/valid.sum().clamp_min(1)
-        offset_weight = self.report["offset_logit_weight"] if self.arm=="offset_logit" else 0.
+        offset_weight = 0.
         _,normal,_,_ = self.geometry_terms(offsets)
-        size_prior = F.smooth_l1_loss(cache["predicted_size"].float(),self.batch["size"].float(),beta=.2)
+        size_prior = (F.smooth_l1_loss(cache["predicted_size"].float(),self.batch["size"].float(),beta=.2)
+                      if bool(self.batch["size_prior_mask"].all()) else cache["predicted_size"].sum()*0.)
         total = coarse_loss+fine_loss+flag_loss+offset_loss+offset_weight*offset_logit_loss+.1*normal+.4*size_prior
         return total,{"coarse":coarse_loss,"fine":fine_loss,"intersection":flag_loss,
                       "offset":offset_loss,"offset_logit_bce":offset_logit_loss,
@@ -483,8 +487,9 @@ class MultiCaseExperiment:
         manifest = json.loads((self.project/self.report["manifest"]).read_text())
         ds = FDGDataset(gate.database,resolution=self.mc.resolution,coarse_resolution=self.mc.coarse_resolution,
                         padding_ratio=self.mc.padding_ratio,query_count=self.report["query_count"],
-                        jaw_points=self.report["jaw_points"],augment=False,seed=self.report["seed"])
+                        jaw_points=self.report["jaw_points"],augment=False,size_dropout=1.,seed=self.report["seed"])
         cases = []
+        variants = {}
         try:
             groups = ds.get_source_groups()
             unique = sorted(set(groups))
@@ -503,6 +508,7 @@ class MultiCaseExperiment:
                     raise ValueError("group split mismatch")
                 seen.add(group)
                 cases.append({"split":split,"slot":len(cases),"fdi":int(row["source_fdi"]),
+                              "record_index":idx,"group":group,
                               "sample":ds[idx],"vertices":np.asarray(row["target_vertices"]).copy(),
                               "faces":np.asarray(row["target_faces"]).copy()})
             for split in ("train","holdout"):
@@ -514,6 +520,27 @@ class MultiCaseExperiment:
             for idx in sorted(originals):
                 if groups[idx] in val and groups[idx] not in seen and int(ds.reader[idx]["variant_index"])==0:
                     add(idx,"extra_holdout")
+            # 已通过315记录的历史几何门禁；只从100个训练组取配对尺寸变体。
+            ds.query_count = 4  # 实际训练查询由 self.query() 生成，不重复采样32768点。
+            original_by_group = {x["group"]:x for x in cases if x["split"]=="train"}
+            for idx,group in enumerate(groups):
+                if group not in original_by_group:
+                    continue
+                row = ds.reader[idx]
+                if int(row["variant_index"])==0:
+                    continue
+                original = original_by_group[group]
+                sample = ds[idx]
+                if (not bool(sample["size_known"]) or bool(sample["size_prior_mask"])
+                    or int(row["source_fdi"])!=original["fdi"]
+                    or not torch.equal(sample["margin_line"],original["sample"]["margin_line"])
+                    or not torch.allclose(sample["fdg_center_mm"],original["sample"]["fdg_center_mm"],atol=1e-5,rtol=0)
+                    or not torch.allclose(sample["fdg_scale_mm"],original["sample"]["fdg_scale_mm"],atol=1e-5,rtol=0)):
+                    raise ValueError("size variant condition/frame mismatch")
+                variants.setdefault(group,[]).append({"split":"train","slot":original["slot"],
+                    "fdi":original["fdi"],"record_index":idx,"group":group,"variant":True,
+                    "sample":sample,"vertices":np.asarray(row["target_vertices"]).copy(),
+                    "faces":np.asarray(row["target_faces"]).copy()})
         finally:
             ds.close()
         train = [x for x in cases if x["split"]=="train"]
@@ -526,6 +553,14 @@ class MultiCaseExperiment:
             scans.append((inside,present))
         for case in train:
             self.prepare_case(case)
+        for entries in variants.values():
+            for case in entries:
+                case["spatial_map"],_,_ = self.make_spatial_map(case["sample"])
+                self.prepare_case(case)
+        self.emit({"event":"augmentation_data_verified","training_groups":len(train),
+                   "variant_groups":len(variants),"variant_records":sum(map(len,variants.values())),
+                   "holdout_variant_records":0,"original_size_hidden":True,
+                   "variant_size_explicit":True})
         self.emit({"event":"offset_target_range","splits":{split:{"min":min(float(x["sample"]["fdg_offsets"].min()) for x in cases if x["split"]==split),
             "max":max(float(x["sample"]["fdg_offsets"].max()) for x in cases if x["split"]==split),
             "outside_count":sum(int(((x["sample"]["fdg_offsets"]<-.5)|(x["sample"]["fdg_offsets"]>1.5)).sum()) for x in cases if x["split"]==split),
@@ -534,13 +569,16 @@ class MultiCaseExperiment:
                    "group_overlap":0,"scan_present_cases":sum(p for n,p in scans),
                    "scan_nonempty_in_frame":sum(n>0 for n,p in scans),
                    "mean_scan_points_in_frame":float(np.mean([n for n,p in scans]))})
-        for arm in self.report["arms"]:
-            self.arm = arm
-            self.fit_arm(cases,train)
+        try:
+            for arm in self.report["arms"]:
+                self.arm = arm
+                self.fit_arm(cases,train,ds,variants)
+        finally:
+            ds.close()
         self.report["complete"] = True
         self.save()
 
-    def fit_arm(self,cases,train):
+    def fit_arm(self,cases,train,ds,variants):
         set_global_seeds(self.report["seed"])
         sample = train[0]["sample"]
         base = create_light_fdg_model(image_dim=sample["view_features"].shape[-1],
@@ -551,9 +589,11 @@ class MultiCaseExperiment:
                                       model,strict=True,map_location="cpu")
         if epoch!=self.report["initial_step"] or not np.isfinite(initial_loss):
             raise ValueError("wrong initial checkpoint")
-        self.emit({"event":"offset_loss_ablation","arm":self.arm,
+        self.emit({"event":"augmentation_ablation","arm":self.arm,
                    "coarse_positive_weight":20.,"fine_positive_weight":2.,"intersection_positive_weight":2.,
-                   "offset_smooth_l1_weight":1.,"offset_logit_weight":self.report["offset_logit_weight"] if self.arm=="offset_logit" else 0.,
+                   "offset_smooth_l1_weight":1.,"offset_logit_weight":0.,
+                   "scan_augmentation":self.arm=="condition_augmentation",
+                   "variant_probability":self.report["variant_probability"] if self.arm=="condition_augmentation" else 0.,
                    "strict_checkpoint":True})
         self.emit({"event":"initialization_verified","arm":self.arm,"source_step":epoch,
                    "initial_loss":float(initial_loss),"parameters":sum(p.numel() for p in model.parameters())})
@@ -565,6 +605,9 @@ class MultiCaseExperiment:
                                  {"params":heads,"lr":self.report["head_lr"]}],weight_decay=.01,betas=(.9,.95))
         generator = torch.Generator(device="cuda").manual_seed(self.report["query_seed"])
         rng = np.random.default_rng(self.report["seed"])
+        augment_rng = np.random.default_rng(self.report["seed"]+31)
+        ds.rng = np.random.default_rng(self.report["seed"]+73)
+        counts = {"original_steps":0,"variant_steps":0,"scan_missing":0,"view_missing":0,"augmented_steps":0}
         self.report.update(initial_loss=float(initial_loss),model_parameters=sum(p.numel() for p in model.parameters()),
                            trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
         monitor = train[:10]+[x for x in cases if x["split"]!="train"]
@@ -577,6 +620,23 @@ class MultiCaseExperiment:
             if i==0:
                 order = rng.permutation(len(train))
             case = train[int(order[i])]
+            if self.arm=="condition_augmentation":
+                pool = variants.get(case["group"],[])
+                if pool and augment_rng.random()<self.report["variant_probability"]:
+                    case = pool[int(augment_rng.integers(len(pool)))]
+                sample = ds[(case["record_index"],True)]
+                # 数据增强只改变扫描条件；同一记录的监督及空间框必须严格保持不变。
+                for key in ("margin_line","size","fdg_coords","fdg_offsets","fdg_intersected","fdg_center_mm","fdg_scale_mm"):
+                    if not torch.equal(sample[key],case["sample"][key]):
+                        raise ValueError("augmentation changed supervision: "+key)
+                if bool(sample["size_known"])!=bool(case.get("variant",False)):
+                    raise ValueError("unexpected explicit size condition")
+                spatial,_,_ = self.make_spatial_map(sample)
+                case = {**case,"sample":sample,"spatial_map":spatial}
+                counts["augmented_steps"] += 1
+            counts["variant_steps" if case.get("variant",False) else "original_steps"] += 1
+            counts["scan_missing"] += int(not bool(case["sample"]["jaw_present"]))
+            counts["view_missing"] += int(not bool(case["sample"]["view_mask"].all()))
             self.activate(case)
             opt.zero_grad(set_to_none=True)
             loss,terms = self.loss(model,generator)
@@ -591,7 +651,7 @@ class MultiCaseExperiment:
                 self.emit({"event":"training","arm":self.arm,"step":step,"losses":{k:v/100 for k,v in accum.items()},
                            "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
                            "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20,
-                           "elapsed_seconds":perf_counter()-started})
+                           "elapsed_seconds":perf_counter()-started,"augmentation_counts":dict(counts)})
                 accum = {}
             if (step-epoch)%2000==0:
                 save_checkpoint(save_path=str(self.output/f"{self.arm}_{step}.pt"),network=model,optimizer=opt,
@@ -600,13 +660,14 @@ class MultiCaseExperiment:
                                     "model_class":type(model).__name__,"feature_sampling":"trilinear",
                                     "offset_fourier":True,"offset_capacity":True,"class_capacity":True,
                                     "wide_hidden":256,"wide_layers":4,"class_hidden":256,"class_layers":4,
-                                    "experiment":"spatial_offset_logit_ablation","research_only":True,
+                                    "experiment":"spatial_condition_augmentation","research_only":True,
                                     "arm":self.arm,"source_step":self.report["initial_step"],
-                                    "offset_logit_weight":self.report["offset_logit_weight"] if self.arm=="offset_logit" else 0.,
+                                    "offset_logit_weight":0.,"augmentation":self.arm=="condition_augmentation",
                                     "initial_checkpoint":self.report["initial_checkpoint"],
                                     "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
                 self.evaluate_all(model,cases if step==epoch+self.report["steps"] else monitor,step)
-        self.emit({"event":"arm_complete","arm":self.arm,"step":step,"elapsed_seconds":perf_counter()-started})
+        self.emit({"event":"arm_complete","arm":self.arm,"step":step,"elapsed_seconds":perf_counter()-started,
+                   "augmentation_counts":dict(counts)})
         del model,opt
         torch.cuda.empty_cache()
 
