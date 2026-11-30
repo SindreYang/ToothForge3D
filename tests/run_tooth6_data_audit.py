@@ -226,7 +226,8 @@ def main() -> dict:
         manifest_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
             "schema": "toothforge3d_tooth6_manifest_v1",
-            "baseline_sha": os.environ.get("GITHUB_SHA", "3b8a78bae16796cf290e85972a2d19dba6039b32"),
+            "baseline_sha": "3b8a78bae16796cf290e85972a2d19dba6039b32",
+            "experiment_sha": os.environ.get("GITHUB_SHA", ""),
             "seed": SEED,
             "target_fdi": list(FDI_CODES),
             "target_training_records": TARGET_RECORDS,
