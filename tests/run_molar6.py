@@ -900,103 +900,174 @@ def infer_line(fdi,margin_line,model_dir,*,scan_points=None,local_frame=None,dev
             "research_only":True}
 
 
+TARGET_EPOCHS=500
+AUG_RUN="46397310169-2"
+RUN_SECONDS=12600
+
+
+def atomic_checkpoint(value,path):
+    temp=path.with_suffix(".tmp")
+    torch.save(value,temp)
+    temp.replace(path)
+
+
 def main():
+    """固定3640个真实增强条件，按完整遍历计epoch；保留历史最优和精确的新断点。"""
+    import math
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
     torch.cuda.manual_seed_all(SEED)
     torch.set_float32_matmul_precision("high")
-    source=Path("/mnt/c/Users/sindre/Downloads/网格生成_邻牙已分割_冠复原_5631.db")
+    runs=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"
+    previous=runs/AUG_RUN
+    root=previous/"molar6"
     out=Path(os.environ["TF_RESULTS"])/"molar6"
     out.mkdir(parents=True,exist_ok=False)
-    if not source.exists():
-        raise FileNotFoundError("existing 5631-case source unavailable")
+    completed=[]
+    for line in (previous/"molar6.log").read_text(encoding="utf-8",errors="replace").splitlines():
+        if line.startswith("MOLAR6 {"):
+            event=json.loads(line[7:])
+            if event.get("event")=="complete":
+                completed.append(event)
+    if len(completed)!=1:
+        raise ValueError("previous augmentation completion not verified")
+    record=completed[0]
+    if record["steps"]!=12000 or record["train_conditions"]!=3640 or record["val_conditions"]!=365:
+        raise ValueError("unexpected augmented baseline")
+    prior_seconds=float(record["cumulative_training_seconds"])
+    remaining=min(RUN_SECONDS,36000-prior_seconds-180.)
+    if remaining<=0:
+        raise RuntimeError("cumulative training budget exhausted")
+    records=json.loads((root/"augmented_manifest.json").read_text(encoding="utf-8"))
+    train=[r for r in records if r["split"]=="train"]
+    all_val=[r for r in records if r["split"]=="val"]
+    val=[r for r in all_val if r["mode"] in MONITOR]
+    tg,vg={r["group"] for r in train},{r["group"] for r in all_val}
+    if (len(train),len(all_val),len(val),len(tg),len(vg))!=(3640,365,200,200,20) or tg&vg:
+        raise ValueError("cached augmentation split mismatch")
+    if len({(r["group"],r["condition_digest"]) for r in train})!=len(train):
+        raise ValueError("duplicate augmented condition")
+    for row in records:
+        if not Path(row["adapted"]).resolve().is_relative_to((root/"conditions").resolve()):
+            raise ValueError("unexpected augmentation path")
+        if not Path(row["original_adapted"]).resolve().is_relative_to((runs/REUSE_RUN/"molar6/adapted").resolve()):
+            raise ValueError("unexpected original adaptation path")
+        if not Path(row["path"]).resolve().is_relative_to((runs/ORIGINAL_RUN/"molar6/cases").resolve()):
+            raise ValueError("unexpected original case path")
+        if not all(Path(row[k]).is_file() for k in ("adapted","original_adapted","path")):
+            raise FileNotFoundError("cached condition missing")
+    counts=Counter(r["mode"] for r in train)
+    if counts["line_only"]!=200 or sum(r["mode"]=="line_only" for r in all_val)!=20:
+        raise ValueError("line-only coverage mismatch")
+    save_json(out/"augmented_manifest.json",records)
+    priors={}
+    for fdi in FDIS:
+        path=root/f"prior_{fdi}.npz"
+        with np.load(path,allow_pickle=False) as z:
+            CrownFDG.get_mesh_quality(z["vertices"],z["faces"])
+            priors[fdi]=Prior(z["vertices"],z["faces"],z["margin"])
+        shutil.copy2(path,out/path.name)
+    emit(event="augmentation_cache_verified",train_conditions=len(train),val_conditions=len(all_val),
+         monitor_conditions=len(val),train_groups=len(tg),val_groups=len(vg),modes=dict(counts),
+         group_overlap=0,source_run=AUG_RUN)
     free,total=torch.cuda.mem_get_info()
     budget=free-max(512*2**20,int(.05*total))
     if budget<2**30:
         raise RuntimeError("GPU free-memory gate")
     torch.cuda.set_per_process_memory_fraction(budget/total)
     emit(event="gpu",gpu=torch.cuda.get_device_name(0),budget_mib=round(budget/2**20,1))
-    converter=CrownFDG(FDGConfig(resolution=128))
-    records,priors=reuse_prepared(out,converter)
-    train,all_val=augment_conditions(records,priors,source,out)
-    val=[r for r in all_val if r["mode"] in MONITOR]
+    last=torch.load(root/"last.pt",map_location="cpu",weights_only=True)
+    historical_best=torch.load(root/"best.pt",map_location="cpu",weights_only=True)
+    if last["step"]!=record["steps"] or historical_best["step"]!=record["best_step"] or tuple(last["fdi"])!=FDIS or tuple(historical_best["fdi"])!=FDIS:
+        raise ValueError("wrong previous augmentation checkpoint")
     model=Molar6Model().cuda()
-    runs=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"
-    previous=runs/CONTINUATION_RUN
-    complete=[]
-    previous_log=previous/"molar6.log"
-    if previous_log.is_file():
-        for line in previous_log.read_text(encoding="utf-8",errors="replace").splitlines():
-            if line.startswith("MOLAR6 {"):
-                event=json.loads(line[7:])
-                if event.get("event")=="complete": complete.append(event)
-    # 旧续训若未成功完成，显式回退前一轮已完成的最佳权重。
-    prior_seconds=233.18+sum(float(x["seconds"]) for x in complete)
-    if not complete and previous_log.is_file():
-        prior_seconds+=5400. # 保守计入未确认续训的全部上限
-    remaining=min(TRAIN_SECONDS,36000-prior_seconds-60.)
-    if remaining<=0: raise RuntimeError("training budget exhausted")
-    previous_root=(previous if complete else runs/REUSE_RUN)/"molar6"
-    historical_best=torch.load(previous_root/"best.pt",map_location="cpu",weights_only=True)
-    if tuple(historical_best["fdi"])!=FDIS: raise ValueError("wrong prior checkpoint")
+    # 先复核历史最优，再从末次权重+AdamW续训，不因重启丢弃12000步训练轨迹。
     model.load_state_dict(historical_best["model"],strict=True)
-    emit(event="resume_verified",source_step=historical_best["step"],source_run=CONTINUATION_RUN if complete else REUSE_RUN,
-         optimizer_restored=False,prior_seconds=prior_seconds)
-    baseline=evaluate(model,val,priors,out,"initial_robust")
-    resumed=baseline
-    torch.save({"model":model.state_dict(),"step":0,"fdi":FDIS,"val_chamfer_rms_mm":baseline,
-                "source_step":historical_best["step"]},out/"best.pt")
+    best=evaluate(model,val,priors,out,"historical_best")
+    if abs(best-float(historical_best["val_chamfer_rms_mm"]))>1e-3:
+        raise ValueError("historical validation mismatch")
+    shutil.copy2(root/"best.pt",out/"best.pt")
+    model.load_state_dict(last["model"],strict=True)
+    resumed=evaluate(model,val,priors,out,"resume_last")
+    optim=torch.optim.AdamW(model.parameters(),lr=1e-4,weight_decay=1e-4)
+    optim.load_state_dict(last["optimizer"])
+    for group in optim.param_groups:
+        group["lr"]=1e-4
     trainer=BatchTrainer(model,train,priors,budget)
     trainer.tune()
-    emit(event="training_started",initial_step=INITIAL_STEP,steps=STEPS,additional_steps=STEPS-INITIAL_STEP,seconds_limit=remaining,
-         train_conditions=len(train),val_conditions=len(all_val),monitor_conditions=len(val),
-         batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()},**gpu_utilization())
-    optim=torch.optim.AdamW(model.parameters(),lr=3e-4,weight_decay=1e-4)
-    rng=np.random.default_rng(SEED+INITIAL_STEP)
+    completed_epochs,partial=divmod(int(record["cases_seen"]),len(train))
+    start_epoch=completed_epochs
+    step=int(last["step"])
+    seen=int(record["cases_seen"])
+    previous_seen=seen
+    best_step=int(historical_best["step"])
+    best_epoch=None
+    rng=np.random.default_rng(SEED+step)
     started=perf_counter()
-    best=baseline
-    best_step=0
-    losses=[]
-    pending=[]
-    seen=0
     torch.cuda.reset_peak_memory_stats()
-    for step in range(INITIAL_STEP+1,STEPS+1):
-        if not pending:
-            pending=trainer.epoch(rng)
-        rows=pending.pop()
-        model.train()
-        optim.zero_grad(set_to_none=True)
-        loss=trainer.batch(rows,rng)
-        seen+=len(rows)
-        if not torch.isfinite(loss):
-            raise FloatingPointError("nonfinite training loss")
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
-        optim.step()
-        losses.append(float(loss.detach()))
-        if step==INITIAL_STEP+1 or step%100==0:
-            elapsed=perf_counter()-started
-            emit(event="training",step=step,loss=float(np.mean(losses)),seconds=round(elapsed,2),
-                 cases_seen=seen,cases_per_second=round(seen/max(elapsed,1e-6),2),
-                 peak_allocated_mib=round(torch.cuda.max_memory_allocated()/2**20,1),
-                 **gpu_utilization())
-            losses.clear()
-        timed_out=perf_counter()-started>=remaining
-        if step==INITIAL_STEP+1 or step%2000==0 or timed_out or step==STEPS:
-            score=evaluate(model,val,priors,out,f"step_{step}")
-            checkpoint={"model":model.state_dict(),"step":step,"fdi":FDIS,"method":"template_deformation_v1",
-                        "val_chamfer_rms_mm":score,"optimizer":optim.state_dict()}
-            torch.save(checkpoint,out/"last.pt")
-            if score<best:
-                best,best_step=score,step
-                torch.save(checkpoint,out/"best.pt")
-        if timed_out:
+    emit(event="training_started",target_epochs=TARGET_EPOCHS,completed_epochs=start_epoch,
+         previous_partial_samples=partial,initial_step=step,previous_cases_seen=seen,
+         train_conditions=len(train),val_conditions=len(all_val),seconds_limit=remaining,
+         optimizer_restored=True,lr_start=1e-4,lr_end=1e-5,
+         batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()})
+    last_epoch_seconds=0.
+    for epoch in range(start_epoch+1,TARGET_EPOCHS+1):
+        elapsed=perf_counter()-started
+        # 只完成整轮；为最终验证和最后一次保存保留工作流时间。
+        if elapsed+max(60.,last_epoch_seconds*1.5)>=remaining:
             break
-    model.load_state_dict(torch.load(out/"best.pt",map_location="cuda",weights_only=True)["model"],strict=True)
+        epoch_started=perf_counter()
+        progress=(epoch-start_epoch-1)/max(1,TARGET_EPOCHS-start_epoch-1)
+        lr=1e-5+.5*(1e-4-1e-5)*(1.+math.cos(math.pi*progress))
+        for group in optim.param_groups:
+            group["lr"]=lr
+        batches=trainer.epoch(rng)
+        if sum(map(len,batches))!=len(train):
+            raise RuntimeError("epoch coverage mismatch")
+        model.train()
+        weighted_loss=0.
+        count=0
+        for rows in batches:
+            optim.zero_grad(set_to_none=True)
+            loss=trainer.batch(rows,rng)
+            if not bool(torch.isfinite(loss)):
+                raise FloatingPointError("nonfinite loss")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+            optim.step()
+            step+=1
+            seen+=len(rows)
+            count+=len(rows)
+            weighted_loss+=float(loss.detach())*len(rows)
+        if count!=len(train):
+            raise RuntimeError("incomplete training epoch")
+        completed_epochs=epoch
+        last_epoch_seconds=perf_counter()-epoch_started
+        score=None
+        if epoch==start_epoch+1 or epoch%5==0 or epoch==TARGET_EPOCHS:
+            score=evaluate(model,val,priors,out,f"epoch_{epoch}")
+        checkpoint={"model":model.state_dict(),"optimizer":optim.state_dict(),"step":step,"epoch":epoch,
+                    "fdi":FDIS,"method":"template_deformation_v1",
+                    "val_chamfer_rms_mm":score,"cases_seen":seen,
+                    "rng_state":rng.bit_generator.state,"torch_rng":torch.get_rng_state(),
+                    "cuda_rng":torch.cuda.get_rng_state_all(),
+                    "cumulative_training_seconds":prior_seconds+perf_counter()-started,
+                    "source_run":AUG_RUN}
+        atomic_checkpoint(checkpoint,out/"last.pt")
+        if score is not None and score<best:
+            best,best_step,best_epoch=score,step,epoch
+            atomic_checkpoint(checkpoint,out/"best.pt")
+        elapsed=perf_counter()-started
+        emit(event="training_epoch",epoch=epoch,target_epochs=TARGET_EPOCHS,step=step,
+             loss=weighted_loss/count,lr=lr,val_chamfer_rms_mm=score,cases_seen=seen,
+             seconds=round(elapsed,2),cases_per_second=round((seen-previous_seen)/max(elapsed,1e-6),2),
+             peak_allocated_mib=round(torch.cuda.max_memory_allocated()/2**20,1),**gpu_utilization())
+    if completed_epochs==start_epoch:
+        raise RuntimeError("no additional complete epoch")
     training_seconds=perf_counter()-started
+    model.load_state_dict(torch.load(out/"best.pt",map_location="cpu",weights_only=True)["model"],strict=True)
     evaluate(model,val,priors,out,"best",strict=True)
-    # 真正无Mesh的仅线入口验收；不借用目标冠或邻牙。
     infer_ok=Counter()
     for row in val:
         if row["mode"]!="line_only": continue
@@ -1008,13 +1079,15 @@ def main():
             infer_ok[row["fdi"]]+=1
         except (ValueError,RuntimeError,TypeError,KeyError):
             pass
-    emit(event="line_only_inference",passed=sum(infer_ok.values()),tested=20,
+    emit(event="line_only_inference",tested=20,passed=sum(infer_ok.values()),
          by_fdi={str(f):infer_ok[f] for f in FDIS},orientation="canonical_frame_only")
-    emit(event="complete",train_cases=200,val_cases=20,train_conditions=len(train),val_conditions=len(all_val),steps=step,best_step=best_step,
-         cases_seen=seen,initial_step=INITIAL_STEP,additional_steps=step-INITIAL_STEP,
-         batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()},
-         resumed_chamfer_rms_mm=resumed,prior_chamfer_rms_mm=baseline,best_chamfer_rms_mm=best,seconds=round(training_seconds,2),
-         cumulative_training_seconds=round(prior_seconds+training_seconds,2),
+    emit(event="complete",target_epochs=TARGET_EPOCHS,completed_epochs=completed_epochs,
+         target_reached=completed_epochs==TARGET_EPOCHS,initial_epochs=start_epoch,
+         train_cases=200,val_cases=20,train_conditions=len(train),val_conditions=len(all_val),
+         steps=step,additional_steps=step-int(last["step"]),best_step=best_step,best_epoch=best_epoch,
+         cases_seen=seen,new_cases_seen=seen-previous_seen,previous_partial_samples=partial,
+         resumed_chamfer_rms_mm=resumed,best_chamfer_rms_mm=best,
+         seconds=round(training_seconds,2),cumulative_training_seconds=round(prior_seconds+training_seconds,2),
          research_only=True,output=str(out))
 
 
