@@ -184,8 +184,9 @@ class MCDGConditionEncoder(nn.Module):
         view_ids = torch.arange(view_count, device=view_features.device)
         if view_mask is None:
             view_mask = torch.ones((batch_size, 3), device=view_features.device, dtype=torch.bool)
-        if view_mask.shape != (batch_size, 3) or not view_mask.bool().any(dim=1).all():
-            raise ValueError("view_mask 必须为 [B,3] 且每例至少一张有效视图")
+        if view_mask.shape != (batch_size, 3):
+            raise ValueError("view_mask 必须为 [B,3]")
+        # 仅颈缘线输入允许全部视图缺失；固定牙位、尺寸及颈缘 token 仍有效。
         view_mask = view_mask.bool()
         if view_scale_mm is None:
             view_scale_mm = view_features.new_zeros(batch_size, 3)
