@@ -1126,13 +1126,60 @@ jobs:
           print(json.dumps({"event":"diagnosis_summary","raw_cases":sum(i["event"]=="raw_decode" for i in report["results"]),"raw_topology_pass":sum(i["event"]=="raw_decode" and i.get("strict_topology",False) for i in report["results"]),"accepted_repairs":sum(i.get("accepted",False) for i in report["results"]),"output":str(out),"peak_allocated_mib":report["peak_allocated_mib"]},ensure_ascii=False),flush=True)
           PY
 
+      - name: Prepare isolated mesh repair dependencies
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.mesh_repair == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Dedicated local venv: keep the existing training environment untouched.
+          repair_env="$TF_PROJECT/outputs/regression/dependencies/mesh-repair-py312-v1"
+          mkdir -p "$(dirname "$repair_env")"
+          if [[ ! -x "$repair_env/bin/python" ]]; then
+            if command -v uv >/dev/null; then
+              uv venv --python "$TF_PYTHON" "$repair_env"
+            else
+              "$TF_PYTHON" -m venv "$repair_env"
+            fi
+          fi
+          base_site="$("$TF_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          repair_site="$("$repair_env/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          printf '%s\n' "$base_site" > "$repair_site/toothforge-base.pth"
+          "$TF_PYTHON" -c 'import numpy,scipy; print("numpy=="+numpy.__version__); print("scipy=="+scipy.__version__)' > "$TF_RESULTS/repair_constraints.txt"
+          if ! "$repair_env/bin/python" -c 'import open3d,pymeshlab; assert hasattr(pymeshlab,"MeshSet")' >"$TF_RESULTS/repair_import.log" 2>&1; then
+            if command -v uv >/dev/null; then
+              uv pip install --python "$repair_env/bin/python" --constraint "$TF_RESULTS/repair_constraints.txt" --only-binary=:all: open3d-cpu pymeshlab >"$TF_RESULTS/repair_install.log" 2>&1 || tail -n 30 "$TF_RESULTS/repair_install.log"
+            else
+              "$repair_env/bin/python" -m pip install --constraint "$TF_RESULTS/repair_constraints.txt" --only-binary=:all: open3d-cpu pymeshlab >"$TF_RESULTS/repair_install.log" 2>&1 || tail -n 30 "$TF_RESULTS/repair_install.log"
+            fi
+          fi
+          "$repair_env/bin/python" - <<'PY'
+          import importlib, json
+          import torch, numpy, scipy
+          from src.fix_mesh import CrownMeshRepair
+          result={}
+          for name in ("open3d","pymeshlab","cubvh","diso"):
+              try:
+                  mod=importlib.import_module(name)
+                  if name=="pymeshlab":
+                      ms=mod.MeshSet()
+                      available=set(mod.filter_list())
+                      needed={"meshing_repair_non_manifold_edges","meshing_repair_non_manifold_vertices"}
+                      if not needed.issubset(available):
+                          raise RuntimeError("required mesh repair plugins missing")
+                  result[name]={"ok":True,"version":str(getattr(mod,"__version__","unknown"))}
+              except Exception as exc:
+                  result[name]={"ok":False,"error":str(exc)}
+          print(json.dumps({"event":"repair_dependency_preflight","packages":result,"torch":torch.__version__,"numpy":numpy.__version__,"scipy":scipy.__version__,"cuda":torch.cuda.is_available()}),flush=True)
+          assert torch.cuda.is_available()
+          PY
+          echo "TF_REPAIR_PYTHON=$repair_env/bin/python" >> "$GITHUB_ENV"
       - name: Verify standalone crown mesh repair (local only)
         if: steps.setup.outcome == 'success' && steps.setup.outputs.mesh_repair == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          "$TF_PYTHON" -m py_compile src/fix_mesh.py
-          "$TF_PYTHON" -u - <<'PY'
+          "$TF_REPAIR_PYTHON" -m py_compile src/fix_mesh.py
+          "$TF_REPAIR_PYTHON" -u - <<'PY'
           import os,json
           from pathlib import Path
           from time import perf_counter
