@@ -1201,13 +1201,15 @@ jobs:
           assert torch.cuda.is_available()
           PY
           echo "TF_REPAIR_PYTHON=$repair_env/bin/python" >> "$GITHUB_ENV"
-       - name: Run MeshLib BVH dense SDF on FDI 36 decoded crown (local only)
+      - name: Run MeshLib BVH dense SDF on FDI 36 decoded crown (local only)
          if: steps.setup.outcome == 'success' && steps.setup.outputs.meshlib_sdf_test == 'true'
          shell: bash
          run: |
            set -euo pipefail
+           set +e
            "$TF_REPAIR_PYTHON" -m pytest -q --tb=short "$SINDRE_SNAPSHOT/test/test_meshlib_bvh_remesh.py" >"$TF_RESULTS/meshlib_sdf_unit.log" 2>&1
            unit_status=$?
+           set -e
            cat "$TF_RESULTS/meshlib_sdf_unit.log"
            if [[ "$unit_status" != 0 ]]; then exit "$unit_status"; fi
            "$TF_REPAIR_PYTHON" -u -m tests.run_meshlib_sdf_remesh
