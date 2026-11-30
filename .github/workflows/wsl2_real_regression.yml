@@ -111,6 +111,11 @@ jobs:
             formal_only=false
             reconstruct_only=false
           fi
+          prior_selection=false
+          if git log -1 --format=%B | grep -Fxq '[prior-selection]'; then
+            prior_selection=true
+          fi
+          echo "prior_selection=$prior_selection" >> "$GITHUB_OUTPUT"
           echo "single_case_only=$single_case_only" >> "$GITHUB_OUTPUT"
           echo "reconstruct_only=$reconstruct_only" >> "$GITHUB_OUTPUT"
           echo "formal_only=$formal_only" >> "$GITHUB_OUTPUT"
@@ -601,7 +606,7 @@ jobs:
                                 "peak_reserved_mib":report["peak_reserved_mib"]}),flush=True)
           PY
       - name: Single-case fitting preflight
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -609,8 +614,170 @@ jobs:
           "$TF_PYTHON" -m py_compile tests/run_single_case_fit.py
           "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
       - name: Single-case fitting and threshold comparison
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true'
         shell: bash
         run: |
           set -euo pipefail
           "$TF_PYTHON" -u -m tests.run_single_case_fit 2>&1 | tee "$TF_RESULTS/single_case.log"
+
+      - name: Select representative real crown priors (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -u - <<'PY'
+          import hashlib
+          import json
+          import os
+          from collections import defaultdict
+          from pathlib import Path
+          
+          import numpy as np
+          from sindre.lmdb import Reader
+          from sindre.utils3d.sindremesh import SindreMesh
+          from process.extract_simple import get_target_fdi
+          from tests.run_model_regression import ModelRegression
+          
+          project = Path(os.environ["TF_PROJECT"])
+          source = Path(os.environ["TF_DB"])
+          output = Path(os.environ["TF_RESULTS"]) / "shape_priors"
+          output.mkdir(parents=True, exist_ok=False)
+          raw_path = Path("/mnt/c/Users/sindre/Downloads/网格生成_邻牙已分割_冠复原_5631.db")
+          if not raw_path.exists():
+              raise FileNotFoundError("Original LMDB unavailable on this runner")
+          manifest = json.loads((project / "outputs/regression/runs/46278601185-1/multi_case_manifest.json").read_text())
+          gate = ModelRegression(project, source, output)
+          accepted = set(gate.check_data())
+          
+          def fingerprint(row):
+              d = row["design_mesh"]
+              h = hashlib.sha256()
+              for key, dtype in (("vertices", "<f4"), ("faces", "<i8")):
+                  arr = np.ascontiguousarray(d[key], dtype=dtype)
+                  h.update(np.asarray(arr.shape, dtype="<i8").tobytes())
+                  h.update(arr.tobytes())
+              return h.hexdigest()
+          
+          # Use only the fixed training split, exclude all other accepted source groups.
+          candidates = defaultdict(list)
+          wanted = defaultdict(list)
+          held = set()
+          with Reader(str(source)) as src, Reader(str(gate.database)) as db:
+              train = {int(item["record_index"]): item for item in manifest["train"]}
+              train_groups = {int(item["source_group"]) for item in train.values()}
+              if len(train) != 100 or len(train_groups) != 100:
+                  raise ValueError("unexpected training manifest")
+              for idx in accepted:
+                  row = db[idx]
+                  if int(row["source_group"]) not in train_groups:
+                      held.add(fingerprint(src[int(row["source_case_index"])]))
+              for idx, item in train.items():
+                  if idx not in accepted:
+                      raise ValueError("unaccepted training record")
+                  row = db[idx]
+                  if int(row["variant_index"]) != 0 or int(row["source_group"]) != int(item["source_group"]):
+                      raise ValueError("training manifest mismatch")
+                  fdi = int(row["source_fdi"])
+                  raw = src[int(row["source_case_index"])]
+                  if get_target_fdi(raw, idx) != fdi:
+                      raise ValueError("source FDI mismatch")
+                  digest = fingerprint(raw)
+                  if digest in held:
+                      continue
+                  v = np.asarray(row["target_vertices"], dtype=np.float64)
+                  f = np.asarray(row["target_faces"], dtype=np.int64)
+                  margin = np.asarray(row["margin_line"], dtype=np.float64)
+                  wanted[digest].append((idx, fdi, v, f, margin))
+          
+          # Confirm each candidate is present in the original 5631-case LMDB.
+          # No case IDs, geometry or patient fields are written to CI logs.
+          matches = defaultdict(list)
+          with Reader(str(raw_path)) as raw:
+              count = len(raw)
+              for i in range(count):
+                  row = raw[i]
+                  try:
+                      digest = fingerprint(row)
+                  except (KeyError, TypeError, ValueError):
+                      continue
+                  if digest in wanted:
+                      matches[digest].append((i, get_target_fdi(row, i)))
+          
+          def descriptor(v, f, margin):
+              if len(v) < 4 or len(f) < 4 or not np.isfinite(v).all():
+                  return None
+              tri = v[f]
+              area = np.linalg.norm(np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0]), axis=1)*.5
+              if np.any(area <= 1e-10):
+                  return None
+              edges = np.sort(np.concatenate([f[:, [0,1]], f[:, [1,2]], f[:, [2,0]]]), axis=1)
+              edges, counts = np.unique(edges, axis=0, return_counts=True)
+              if np.any(counts > 2):
+                  return None
+              boundary = edges[counts == 1]
+              if not len(boundary):
+                  return None
+              _, degree = np.unique(boundary.ravel(), return_counts=True)
+              if np.any(degree != 2):
+                  return None
+              from scipy.sparse import coo_matrix
+              from scipy.sparse.csgraph import connected_components
+              graph = coo_matrix((np.ones(len(edges)), (edges[:,0], edges[:,1])), shape=(len(v),len(v))).tocsr()
+              n, labels = connected_components(graph, directed=False)
+              if len(np.unique(labels[np.unique(f)])) != 1:
+                  return None
+              graph_b = coo_matrix((np.ones(len(boundary)), (boundary[:,0],boundary[:,1])), shape=(len(v),len(v))).tocsr()
+              _, blabels = connected_components(graph_b, directed=False)
+              if len(np.unique(blabels[boundary.ravel()])) != 1:
+                  return None
+              center = margin.mean(0)
+              size = np.array([np.ptp(v[:,0]),np.ptp(v[:,1]),v[:,2].max()-center[2]])
+              if np.any(size <= 0):
+                  return None
+              rng = np.random.default_rng(1024)
+              ids = rng.choice(len(f), 4096, p=area/area.sum())
+              uv = rng.random((4096,2))
+              uv[uv.sum(1)>1] = 1-uv[uv.sum(1)>1]
+              t = tri[ids]
+              pts = t[:,0]+uv[:,0,None]*(t[:,1]-t[:,0])+uv[:,1,None]*(t[:,2]-t[:,0])
+              normalized = (pts-center)/size
+              hist, _ = np.histogramdd(normalized, bins=(8,8,8), range=((-1,1),(-1,1),(-.5,1.5)))
+              hist = hist.ravel()/max(hist.sum(),1)
+              return np.concatenate((np.log(size), 4*np.sqrt(hist))), size
+          
+          for digest, rows in wanted.items():
+              for idx, fdi, v, f, margin in rows:
+                  ids = [i for i, tooth in matches[digest] if tooth == fdi]
+                  if not ids:
+                      continue
+                  desc = descriptor(v, f, margin)
+                  if desc is not None:
+                      features, size = desc
+                      candidates[fdi].append(dict(record_index=idx, original_index=ids[0], fdi=fdi,
+                                                 v=v, f=f, margin=margin, features=features, size=size))
+          
+          # Select a representative real crown (medoid) per exact FDI, not an averaged mesh.
+          # Keep up to three alternatives until six class mapping has been confirmed.
+          report = {"source_count": count, "train_records": len(train), "classes": {},
+                    "selection": "training_only_per_fdi_medoid", "six_class_mapping": None}
+          for fdi, rows in sorted(candidates.items()):
+              x = np.stack([r["features"] for r in rows])
+              distances = np.linalg.norm(x[:,None]-x[None,:],axis=-1).mean(1)
+              group = []
+              for rank, k in enumerate(np.argsort(distances)[:3],1):
+                  row = rows[int(k)]
+                  stem = f"fdi_{fdi}_rank_{rank}"
+                  SindreMesh([row["v"], row["f"]]).save(str(output / (stem+".ply")))
+                  np.save(output / (stem+"_margin.npy"), row["margin"])
+                  group.append({"rank": rank, "original_index": row["original_index"],
+                                "record_index": row["record_index"], "size_mm": row["size"].tolist(),
+                                "mean_distance": float(distances[k]), "mesh": stem+".ply"})
+              report["classes"][str(fdi)] = {"eligible": len(rows), "candidates": group}
+          (output/"manifest.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+          print(json.dumps({"source_count":count,"eligible":sum(map(len,candidates.values())),
+                            "fdi_counts":{str(k):len(v) for k,v in sorted(candidates.items())},
+                            "exported":sum(len(v["candidates"]) for v in report["classes"].values()),
+                            "output":str(output)}, ensure_ascii=False))
+          if not candidates:
+              raise ValueError("No matched and eligible source crowns")
+          PY
