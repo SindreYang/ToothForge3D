@@ -115,6 +115,11 @@ jobs:
           if git log -1 --format=%B | grep -Fxq '[prior-selection]'; then
             prior_selection=true
           fi
+          template_validation=false
+          if git log -1 --format=%B | grep -Fxq '[template-validation]'; then
+            template_validation=true
+          fi
+          echo "template_validation=$template_validation" >> "$GITHUB_OUTPUT"
           echo "prior_selection=$prior_selection" >> "$GITHUB_OUTPUT"
           echo "single_case_only=$single_case_only" >> "$GITHUB_OUTPUT"
           echo "reconstruct_only=$reconstruct_only" >> "$GITHUB_OUTPUT"
@@ -606,7 +611,7 @@ jobs:
                                 "peak_reserved_mib":report["peak_reserved_mib"]}),flush=True)
           PY
       - name: Single-case fitting preflight
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -614,7 +619,7 @@ jobs:
           "$TF_PYTHON" -m py_compile tests/run_single_case_fit.py
           "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
       - name: Single-case fitting and threshold comparison
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -783,4 +788,174 @@ jobs:
                             "output":str(output)}, ensure_ascii=False))
           if not candidates:
               raise ValueError("No matched and eligible source crowns")
+          PY
+
+      - name: Validate 28 fixed crown templates (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.template_validation == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -u - <<'PY'
+          import json
+          import os
+          import re
+          from collections import Counter
+          from pathlib import Path
+          from time import perf_counter
+          
+          import numpy as np
+          import torch
+          from sindre.utils3d.sindremesh import SindreMesh
+          from src.utils import CrownFDG, FDGConfig
+          
+          project = Path(os.environ["TF_PROJECT"])
+          root = project / "outputs/regression/runs/46360587306-1/ok/开口补了邻接的24个牙冠"
+          out = Path(os.environ["TF_RESULTS"]) / "template_validation"
+          out.mkdir(parents=True, exist_ok=False)
+          expected = {q*10+i for q in range(1,5) for i in range(1,8)}
+          converter = CrownFDG(FDGConfig(resolution=128))
+          report = {"source":str(root), "resolution":128, "expected_fdi":sorted(expected),
+                    "limits_mm":{"surface_p95_mm":.5,"surface_sample_max_mm":.5,"margin_to_surface_max_mm":.5},
+                    "frame":"template_arch_provisional_not_scan_verified",
+                    "results":[], "complete":False}
+          def save():
+              (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+          
+          if not root.is_dir():
+              raise FileNotFoundError("User-specified template directory is not accessible")
+          files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in {".ply",".stl",".obj",".off",".vtp"})
+          report["files"] = [str(p.relative_to(root)) for p in files]
+          report["file_count"] = len(files)
+          save()
+          print(json.dumps({"event":"inventory","mesh_files":len(files),"names":report["files"]},ensure_ascii=False),flush=True)
+          entries = []
+          for i,path in enumerate(files):
+              numbers = {int(n) for n in re.findall(r"(?<![0-9])([1-4][1-7])(?![0-9])",path.stem)}
+              fdi = next(iter(numbers)) if len(numbers)==1 else None
+              item = {"index":i,"file":str(path.relative_to(root)),"fdi":fdi,"source_topology_pass":False,
+                      "fdg_geometry_pass":False,"decoded_topology_pass":False,"frame_review_required":True}
+              report["results"].append(item)
+              try:
+                  m = SindreMesh(str(path))
+                  v,f = np.asarray(m.vertices),np.asarray(m.faces)
+                  item.update(vertices=len(v),faces=len(f),size_world_mm=np.ptp(v,axis=0).tolist())
+                  item["source_quality"] = converter.get_mesh_quality(v,f)
+                  item["source_topology_pass"] = True
+                  loops = m.get_boundary(return_points=True,max_boundary=False)
+                  if len(loops)!=1:
+                      raise ValueError("expected exactly one ordered open boundary")
+                  line = np.asarray(loops[0],dtype=np.float64)
+                  if line.ndim!=2 or line.shape[1]!=3 or len(line)<3:
+                      raise ValueError("invalid boundary")
+                  if np.linalg.norm(line[0]-line[-1])<1e-7:
+                      line=line[:-1]
+                  nxt=np.roll(line,-1,axis=0)
+                  lengths=np.linalg.norm(nxt-line,axis=1)
+                  keep=lengths>1e-8
+                  line,lengths=line[keep],lengths[keep]
+                  if len(line)<3 or lengths.sum()<1e-6:
+                      raise ValueError("degenerate boundary")
+                  arc=np.r_[0.,np.cumsum(lengths)]
+                  closed=np.vstack((line,line[0]))
+                  margin=np.stack([np.interp(np.linspace(0,arc[-1],128,endpoint=False),arc,closed[:,j]) for j in range(3)],axis=1)
+                  entries.append((item,v,f,margin))
+              except (ValueError,RuntimeError,TypeError,IndexError) as exc:
+                  if isinstance(exc,torch.cuda.OutOfMemoryError):
+                      raise
+                  item["source_error"]=str(exc)
+              save()
+          
+          mapped=Counter(x["fdi"] for x in report["results"] if x["fdi"] is not None)
+          report["missing_fdi"]=sorted(expected-set(mapped))
+          report["duplicate_fdi"]=sorted(k for k,n in mapped.items() if n>1)
+          report["mapping_pass"]=len(files)==28 and len(mapped)==28 and all(n==1 for n in mapped.values())
+          by_fdi={it["fdi"]:(it,v,f,line) for it,v,f,line in entries if it["fdi"] is not None and mapped[it["fdi"]]==1}
+          frames={}
+          # Use the complete template arch (not any validation crown) to estimate outward and crown axes.
+          # This is a diagnostic rigid frame; production frame alignment still requires manual verification.
+          for quadrants in ((1,2),(3,4)):
+              ids=[q*10+i for q in quadrants for i in range(1,8)]
+              if not all(i in by_fdi for i in ids):
+                  continue
+              centers={i:by_fdi[i][3].mean(0) for i in ids}
+              p=np.stack(list(centers.values()))
+              _,_,vh=np.linalg.svd(p-p.mean(0),full_matrices=False)
+              z=vh[-1]
+              crown=np.stack([by_fdi[i][1].mean(0)-centers[i] for i in ids])
+              if np.median(crown@z)<0:
+                  z=-z
+              for i in ids:
+                  q,n=divmod(i,10)
+                  a=(quadrants[1] if q==quadrants[0] else quadrants[0])*10+1 if n==1 else i-1
+                  b=i+1 if n<7 else i
+                  tangent=centers[b]-centers[a]
+                  tangent-=z*(tangent@z)
+                  if np.linalg.norm(tangent)<1e-6:
+                      continue
+                  tangent/=np.linalg.norm(tangent)
+                  y=np.cross(z,tangent)
+                  outward=centers[i]-p.mean(0)
+                  if y@outward<0:
+                      y=-y
+                  x=np.cross(y,z)
+                  frame=np.column_stack((x,y,z))
+                  if not np.allclose(frame.T@frame,np.eye(3),atol=1e-6) or np.linalg.det(frame)<.999:
+                      continue
+                  frames[i]=frame
+          
+          free,total=torch.cuda.mem_get_info()
+          budget=free-max(512*2**20,int(.05*total))
+          if budget<512*2**20:
+              raise RuntimeError("not enough free GPU memory for diagnostic")
+          torch.cuda.set_per_process_memory_fraction(budget/total)
+          report["gpu"]={"total_mib":total/2**20,"free_mib":free/2**20,"budget_mib":budget/2**20}
+          torch.cuda.reset_peak_memory_stats()
+          for item,v,f,margin in entries:
+              started=perf_counter()
+              fdi=item["fdi"]
+              stem=f"fdi_{fdi}" if fdi is not None and mapped[fdi]==1 else f"mesh_{item['index']:02d}"
+              try:
+                  origin=margin.mean(0)
+                  frame=frames.get(fdi)
+                  if frame is not None:
+                      item["frame_source"]="complete_template_arch_estimate"
+                  else:
+                      # Still measure representation quality in the original world orientation.
+                      frame=np.eye(3)
+                      item["frame_source"]="world_orientation_only"
+                  local=(v-origin)@frame
+                  line=(margin-origin)@frame
+                  item.update(crown_mean_z_mm=float(local[:,2].mean()),size_local_mm=np.ptp(local,axis=0).tolist(),
+                              frame=frame.tolist(),origin=origin.tolist())
+                  fdg=converter.get_fdg(local,f,line,cut_closed=False)
+                  with torch.no_grad():
+                      dv,df=converter.get_mesh(fdg)
+                  result=converter.get_roundtrip_geometry(local,f,line,dv,df)
+                  item.update(result,fdg_cells=len(fdg["coords"]),
+                              fdg_geometry_pass=all(result[k]<=lim for k,lim in report["limits_mm"].items()),
+                              decoded_topology_pass=bool(result["topology_pass"]))
+                  SindreMesh([local,f]).save(str(out/(stem+"_reference.ply")))
+                  SindreMesh([dv.cpu().numpy(),df.cpu().numpy()]).save(str(out/(stem+"_decoded.ply")))
+                  np.savez_compressed(out/(stem+"_fdg.npz"),**fdg)
+                  # Keep only local outputs; do not publish meshes or images as CI artifacts.
+              except (ValueError,RuntimeError,TypeError,IndexError) as exc:
+                  if isinstance(exc,torch.cuda.OutOfMemoryError):
+                      raise
+                  item["fdg_error"]=str(exc)
+              finally:
+                  item["seconds"]=round(perf_counter()-started,3)
+                  save()
+                  print(json.dumps({"event":"template_result",**{k:item.get(k) for k in
+                      ("fdi","index","source_topology_pass","frame_source","crown_mean_z_mm","fdg_cells",
+                       "surface_p95_mm","surface_sample_max_mm","margin_to_surface_max_mm","nonmanifold_edges",
+                       "fdg_geometry_pass","decoded_topology_pass","source_error","fdg_error","seconds")}},ensure_ascii=False),flush=True)
+          report.update(complete=True,source_pass=sum(i["source_topology_pass"] for i in report["results"]),
+                        fdg_geometry_pass=sum(i["fdg_geometry_pass"] for i in report["results"]),
+                        decoded_topology_pass=sum(i["decoded_topology_pass"] for i in report["results"]),
+                        provisional_frames=len(frames),peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20,
+                        peak_reserved_mib=torch.cuda.max_memory_reserved()/2**20)
+          save()
+          print(json.dumps({"event":"template_summary",**{k:report[k] for k in ("file_count","mapping_pass","missing_fdi","duplicate_fdi","source_pass","fdg_geometry_pass","decoded_topology_pass","provisional_frames","peak_allocated_mib","peak_reserved_mib")},"output":str(out)},ensure_ascii=False),flush=True)
+          if not files:
+              raise ValueError("no mesh files in template directory")
           PY
