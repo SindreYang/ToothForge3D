@@ -11,14 +11,14 @@ permissions:
 
 concurrency:
   group: toothforge-wsl2-real-regression
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.head_ref == 'feat/wide-fdg-500-epochs' }}
 
 jobs:
   real-regression:
     # Only this trusted internal branch (never fork PRs).
     if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'feat/scan-only-fdg-pipeline' || github.head_ref == 'feat/fdg-single-case-fit' || github.head_ref == 'feat/wide-fdg-500-epochs')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 1440
+    timeout-minutes: ${{ github.head_ref == 'feat/wide-fdg-500-epochs' && 7200 || 1440 }}
     env:
       PYTHONUTF8: "1"
       PYTHONUNBUFFERED: "1"
