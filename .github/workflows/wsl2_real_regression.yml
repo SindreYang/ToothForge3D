@@ -1170,9 +1170,12 @@ jobs:
                   v,f,detail=repair.fix(m.vertices,m.faces,margin)
                   quality=conv.get_roundtrip_geometry(ref.vertices,ref.faces,margin,torch.as_tensor(v,device="cuda").float(),torch.as_tensor(f,device="cuda").long())
                   row.update(detail,**quality)
-                  row["passed"]=bool(quality["topology_pass"] and quality["surface_p95_mm"]<=.15 and quality["margin_to_surface_max_mm"]<=.25)
+                  row["geometry_eligible"]=bool(quality["topology_pass"] and quality["surface_p95_mm"]<=.15 and quality["margin_to_surface_max_mm"]<=.25)
+                  row["passed"]=bool(row["geometry_eligible"] and not detail.get("review_only",False))
                   if row["passed"]:
                       SindreMesh([v,f]).save(str(out/(stem+"_fixed.ply")))
+                  elif row["geometry_eligible"] and detail.get("review_only",False):
+                      SindreMesh([v,f]).save(str(out/(stem+"_review.ply")))
               except (ValueError,RuntimeError,ImportError) as exc:
                   if isinstance(exc,torch.cuda.OutOfMemoryError): raise
                   row.update(error=str(exc),attempts=repair.attempts)
@@ -1180,7 +1183,8 @@ jobs:
               report["results"].append(row)
               save()
               print(json.dumps({k:v for k,v in row.items() if k!="attempts"},ensure_ascii=False,allow_nan=False),flush=True)
-          report.update(complete=True,passed=sum(x["passed"] for x in report["results"]),tested=len(report["results"]))
+              print(json.dumps({"event":"repair_methods","fdi":fdi,"attempts":row.get("attempts",[])},ensure_ascii=False,allow_nan=False),flush=True)
+          report.update(complete=True,passed=sum(x["passed"] for x in report["results"]),tested=len(report["results"]),review_only=sum(bool(x.get("geometry_eligible") and x.get("review_only")) for x in report["results"]))
           save()
-          print(json.dumps({"event":"repair_summary","passed":report["passed"],"tested":report["tested"],"output":str(out)},ensure_ascii=False),flush=True)
+          print(json.dumps({"event":"repair_summary","passed":report["passed"],"tested":report["tested"],"review_only":report["review_only"],"output":str(out)},ensure_ascii=False),flush=True)
           PY
