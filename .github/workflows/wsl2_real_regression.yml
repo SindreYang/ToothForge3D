@@ -24,7 +24,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
       MPLBACKEND: Agg
       GIT_TERMINAL_PROMPT: "0"
-      SINDRE_SHA: 411053608c1db75b993e47397eb0f8d313ba9ec0
+      SINDRE_SHA: 6992001660c48d5625807c4cd3092b9b8a9ef4bc
       LOCAL_PROJECT: ${{ vars.TOOTHFORGE_LOCAL_PROJECT }}
       LOCAL_SINDRE: ${{ vars.SINDREPY_LOCAL_PROJECT }}
     steps:
@@ -114,6 +114,7 @@ jobs:
             reconstruct_only=false
           fi
           echo "meshlib_sdf_test=$meshlib_sdf_test" >> "$GITHUB_OUTPUT"
+          echo "persist_only=$persist_only" >> "$GITHUB_OUTPUT"
           echo "reconstruct_only=$reconstruct_only" >> "$GITHUB_OUTPUT"
           echo "formal_only=$formal_only" >> "$GITHUB_OUTPUT"
           echo "infer_only=$infer_only" >> "$GITHUB_OUTPUT"
