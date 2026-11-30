@@ -123,6 +123,11 @@ jobs:
           if git log -1 --format=%B | grep -Fxq '[fdg-diagnosis]'; then
             fdg_diagnosis=true
           fi
+          mesh_repair=false
+          if git log -1 --format=%B | grep -Fxq '[mesh-repair]'; then
+            mesh_repair=true
+          fi
+          echo "mesh_repair=$mesh_repair" >> "$GITHUB_OUTPUT"
           echo "fdg_diagnosis=$fdg_diagnosis" >> "$GITHUB_OUTPUT"
           echo "template_validation=$template_validation" >> "$GITHUB_OUTPUT"
           echo "prior_selection=$prior_selection" >> "$GITHUB_OUTPUT"
@@ -616,7 +621,7 @@ jobs:
                                 "peak_reserved_mib":report["peak_reserved_mib"]}),flush=True)
           PY
       - name: Single-case fitting preflight
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true' && steps.setup.outputs.mesh_repair != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -624,7 +629,7 @@ jobs:
           "$TF_PYTHON" -m py_compile tests/run_single_case_fit.py
           "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
       - name: Single-case fitting and threshold comparison
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true' && steps.setup.outputs.mesh_repair != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1119,4 +1124,63 @@ jobs:
           report["peak_reserved_mib"]=torch.cuda.max_memory_reserved()/2**20
           save()
           print(json.dumps({"event":"diagnosis_summary","raw_cases":sum(i["event"]=="raw_decode" for i in report["results"]),"raw_topology_pass":sum(i["event"]=="raw_decode" and i.get("strict_topology",False) for i in report["results"]),"accepted_repairs":sum(i.get("accepted",False) for i in report["results"]),"output":str(out),"peak_allocated_mib":report["peak_allocated_mib"]},ensure_ascii=False),flush=True)
+          PY
+
+      - name: Verify standalone crown mesh repair (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.mesh_repair == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -m py_compile src/fix_mesh.py
+          "$TF_PYTHON" -u - <<'PY'
+          import os,json
+          from pathlib import Path
+          from time import perf_counter
+          import numpy as np
+          import torch
+          from sindre.utils3d.sindremesh import SindreMesh
+          from src.fix_mesh import CrownMeshRepair
+          from src.utils import CrownFDG,FDGConfig
+          
+          base=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs/46363372154-1/template_validation"
+          raw=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs/46364603977-1/fdg_diagnosis"
+          out=Path(os.environ["TF_RESULTS"])/"mesh_repair"
+          out.mkdir(parents=True,exist_ok=False)
+          free,total=torch.cuda.mem_get_info()
+          budget=free-max(512*2**20,int(.05*total))
+          if budget<512*2**20: raise RuntimeError("insufficient free GPU memory")
+          torch.cuda.set_per_process_memory_fraction(budget/total)
+          report={"results":[],"complete":False}
+          conv=CrownFDG(FDGConfig(resolution=128))
+          def save():
+              (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+          items=json.loads((base/"report.json").read_text())["results"]
+          order={16:0,36:1,42:2,46:3}
+          for item in sorted(items,key=lambda i:order.get(i["fdi"],4)):
+              if not item["fdg_geometry_pass"]: continue
+              fdi=item["fdi"]
+              stem=f"fdi_{fdi}"
+              row={"event":"repair_result","fdi":fdi,"passed":False}
+              t=perf_counter()
+              repair=CrownMeshRepair()
+              try:
+                  m=SindreMesh(str(raw/(stem+"_128_raw.ply")))
+                  ref=SindreMesh(str(base/(stem+"_reference.ply")))
+                  with np.load(base/(stem+"_fdg.npz"),allow_pickle=False) as z: margin=z["margin_line_mm"]
+                  v,f,detail=repair.fix(m.vertices,m.faces,margin)
+                  quality=conv.get_roundtrip_geometry(ref.vertices,ref.faces,margin,torch.as_tensor(v,device="cuda").float(),torch.as_tensor(f,device="cuda").long())
+                  row.update(detail,**quality)
+                  row["passed"]=bool(quality["topology_pass"] and quality["surface_p95_mm"]<=.15 and quality["margin_to_surface_max_mm"]<=.25)
+                  if row["passed"]:
+                      SindreMesh([v,f]).save(str(out/(stem+"_fixed.ply")))
+              except (ValueError,RuntimeError,ImportError) as exc:
+                  if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                  row.update(error=str(exc),attempts=repair.attempts)
+              row["seconds"]=round(perf_counter()-t,3)
+              report["results"].append(row)
+              save()
+              print(json.dumps({k:v for k,v in row.items() if k!="attempts"},ensure_ascii=False,allow_nan=False),flush=True)
+          report.update(complete=True,passed=sum(x["passed"] for x in report["results"]),tested=len(report["results"]))
+          save()
+          print(json.dumps({"event":"repair_summary","passed":report["passed"],"tested":report["tested"],"output":str(out)},ensure_ascii=False),flush=True)
           PY
