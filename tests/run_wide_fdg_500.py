@@ -102,9 +102,9 @@ class MultiCaseExperiment:
             "source_epoch":100,"initialization":"original_multicase_base_zero_residual_outputs",
             "comparison_run":"46272975062-1","query_seed":155024,
             "manifest":"outputs/regression/runs/46266675204-1/multi_case_manifest.json",
-            "initial_step":0,"epochs":500,"steps":50000,"batch_size":1,"query_count":32768,
+            "initial_step":0,"epochs":500,"steps":1000000,"samples_per_group":20,"batch_size":1,"query_count":32768,
             "jaw_points":4096,"head_lr":3e-4,"backbone_lr":3e-5,"precision":"float32",
-            "augment":False,"coarse_threshold":.5,"fine_threshold":.5,
+            "augment":True,"coarse_threshold":.5,"fine_threshold":.5,
             "offset_weight":1.,"normal_weight":.1,"size_prior_weight":.4,
             "results":[],"independent_holdout_groups":True}
         self.mc = LightFDGConfig()
@@ -229,11 +229,11 @@ class MultiCaseExperiment:
         cpu = FDGDataset.collate([self.sample])
         self.batch = {k:(v if isinstance(v,list) or k in ("fdg_center_mm","fdg_scale_mm") else v.cuda())
                       for k,v in cpu.items()}
-        self.batch["size_known"].fill_(False)
+        
         keys = ("view_features","jaw","target_position","margin_line","jaw_points","jaw_labels",
                 "jaw_present","view_mask","view_scale_mm","size","size_known")
         self.condition = {k:self.batch[k] for k in keys}
-        self.condition["size"] = torch.zeros_like(self.condition["size"])
+        self.condition["size"] = torch.where(self.batch["size_known"][:,None], self.batch["size"], torch.zeros_like(self.batch["size"]))
         self.gt = self.sample["fdg_coords"].cuda()
         self.offsets = self.sample["fdg_offsets"].cuda()
         self.flags = self.sample["fdg_intersected"].cuda()
@@ -363,6 +363,84 @@ class MultiCaseExperiment:
                        "prediction_failures":len(selected)-len(mesh)})
         model.train()
 
+    def prepare_augmented_bank(self, ds, train):
+        """先固定增强条件，复用原始 FDG 监督；训练阶段不重复渲染或增强。"""
+        from collections import Counter
+        import hashlib
+        import shutil
+        root = self.output / "augmented_conditions"
+        root.mkdir(parents=True, exist_ok=True)
+        keys = ("view_features","view_mask","view_scale_mm","jaw_points","jaw_labels","jaw_present","size_known")
+        target_keys = ("margin_line","size","fdg_coords","fdg_offsets","fdg_intersected","fdg_center_mm","fdg_scale_mm","coarse_target")
+        ds.query_count = 4  # 训练 loss 自行生成完整 32768 查询，不重复生成 Dataset 查询
+        bank, counts = [], Counter()
+        view_hashes = set()
+        for gi, case in enumerate(train):
+            idx = case["record_index"]
+            row = ds.reader[idx]
+            scans = sorted(str(k) for k in np.asarray(row.get("scan_keys",[])).reshape(-1))
+            # 已经预计算的原始、大小范围裁剪、局部及预备体扫描条件。
+            for slot in range(self.report["samples_per_group"]):
+                ds.rng = np.random.default_rng(self.report["seed"] + idx*1009 + slot)
+                if slot == 0:
+                    sample, mode = case["sample"], "original"
+                elif slot <= 10 and scans:
+                    key = scans[(slot-1)%len(scans)]
+                    sample, mode = ds[(idx,True,key)], "cached_crop_" + key.rsplit("_",2)[1]
+                else:
+                    sample, mode = ds[(idx,True)], "random_degraded"
+                if slot in (14,15,18,19):
+                    sample = dict(sample)
+                    sample["jaw_points"] = torch.zeros_like(sample["jaw_points"])
+                    sample["jaw_labels"] = torch.zeros_like(sample["jaw_labels"])
+                    sample["jaw_present"] = torch.tensor(False)
+                    mode = "views_without_jaw"
+                if slot in (16,17,18,19):
+                    sample = dict(sample)
+                    for k in ("view_features","view_mask","view_scale_mm"):
+                        sample[k] = torch.zeros_like(sample[k])
+                    mode = "margin_only" if not bool(sample["jaw_present"]) else "jaw_without_views"
+                if slot in (16,17) and not bool(sample["jaw_present"]):
+                    sample["jaw_points"] = case["sample"]["jaw_points"].clone()
+                    sample["jaw_labels"] = case["sample"]["jaw_labels"].clone()
+                    sample["jaw_present"] = case["sample"]["jaw_present"].clone()
+                    mode = "jaw_without_views" if bool(sample["jaw_present"]) else "margin_only"
+                if slot >= 14:
+                    sample["size_known"] = torch.tensor(False)
+                for key in target_keys:
+                    if not torch.equal(sample[key],case["sample"][key]):
+                        raise ValueError("augmentation changed supervised target: "+key)
+                condition = {k:sample[k].clone() for k in keys if k!="view_features"}
+                view = sample["view_features"].contiguous()
+                digest = hashlib.sha256(view.numpy().tobytes()).hexdigest()
+                view_path = root / ("view_"+digest+".pt")
+                if digest not in view_hashes:
+                    if shutil.disk_usage(root).free < 2*2**30:
+                        raise RuntimeError("insufficient disk for augmentation cache")
+                    torch.save(view,view_path)
+                    view_hashes.add(digest)
+                condition["view_file"] = view_path.name
+                condition_path = root / f"condition_{gi:03d}_{slot:02d}.pt"
+                torch.save(condition,condition_path)
+                counts[mode] += 1
+                bank.append({"group_index":gi,"slot":slot,"condition_file":condition_path.name,"mode":mode})
+            if (gi+1)%10==0:
+                self.emit({"event":"augmentation_progress","groups":gi+1,"samples":len(bank),"modes":dict(counts)})
+        if not all(counts[k]>0 for k in ("original","margin_only","jaw_without_views","views_without_jaw")) or not any(k.startswith("cached_crop_") for k in counts):
+            raise RuntimeError("required degraded input/crop coverage missing")
+        manifest = {"samples":bank,"counts":dict(counts),"groups":len(train),"unique_views":len(view_hashes),"complete":True}
+        (root/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
+        self.emit({"event":"augmentation_complete","samples":len(bank),"groups":len(train),"modes":dict(counts),"unique_views":len(view_hashes)})
+        return bank
+
+    def load_augmented_case(self, train, entry):
+        root = self.output / "augmented_conditions"
+        base = train[entry["group_index"]]
+        condition = torch.load(root/entry["condition_file"],map_location="cpu",weights_only=True)
+        view_file = condition.pop("view_file")
+        condition["view_features"] = torch.load(root/view_file,map_location="cpu",weights_only=True)
+        return {**base,"sample":{**base["sample"],**condition}}
+
     def run(self):
         set_global_seeds(self.report["seed"])
         free,total = torch.cuda.mem_get_info()
@@ -415,12 +493,16 @@ class MultiCaseExperiment:
                         or int(row["source_fdi"])!=entry["fdi"]):
                         raise ValueError("manifest source group/variant mismatch")
                     seen.add(group)
-                    cases.append({"split":split,"slot":slot,"fdi":int(entry["fdi"]),
+                    cases.append({"split":split,"slot":slot,"fdi":int(entry["fdi"]),"record_index":idx,
                                   "sample":ds[idx],"vertices":np.asarray(row["target_vertices"]).copy(),
                                   "faces":np.asarray(row["target_faces"]).copy()})
         finally:
             ds.close()
         train = [x for x in cases if x["split"]=="train"]
+        bank = self.prepare_augmented_bank(ds,train)
+        ds.close()
+        if len(bank)!=2000:
+            raise ValueError("expected exactly 2000 prepared training samples")
         for case in train:
             self.prepare_case(case)
         self.emit({"event":"manifest_verified","train_cases":len(train),"holdout_cases":3,
@@ -463,10 +545,10 @@ class MultiCaseExperiment:
         started = perf_counter()
         accum = {}
         for step in range(epoch+1,epoch+self.report["steps"]+1):
-            i = (step-epoch-1)%len(train)
+            i = (step-epoch-1)%len(bank)
             if i==0:
-                order = rng.permutation(len(train))
-            case = train[int(order[i])]
+                order = rng.permutation(len(bank))
+            case = self.load_augmented_case(train,bank[int(order[i])])
             self.activate(case)
             opt.zero_grad(set_to_none=True)
             loss,terms = self.loss(model,generator)
@@ -478,12 +560,12 @@ class MultiCaseExperiment:
             for k,value in {"loss":loss,**terms}.items():
                 accum[k] = accum.get(k,0.)+float(value.detach())
             if (step-epoch)%100==0:
-                self.emit({"event":"training","step":step,"epoch":(step-epoch)//len(train),"epochs":self.report["epochs"],"losses":{k:v/100 for k,v in accum.items()},
+                self.emit({"event":"training","step":step,"epoch":(step-epoch)//len(bank),"epochs":self.report["epochs"],"epoch_step":(step-epoch-1)%len(bank)+1,"losses":{k:v/100 for k,v in accum.items()},
                            "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,
                            "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20,
                            "elapsed_seconds":perf_counter()-started})
                 accum = {}
-            if (step-epoch)%2000==0:
+            if (step-epoch)%(5*len(bank))==0:
                 save_checkpoint(save_path=str(self.output/f"joint_{step}.pt"),network=model,optimizer=opt,
                                 loss=float(loss.detach()),curr_iter=step,save_best_only=False,
                                 extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
@@ -494,8 +576,9 @@ class MultiCaseExperiment:
                                     "source_epoch":self.report["source_epoch"],
                                     "initial_checkpoint":self.report["initial_checkpoint"],
                                     "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
-                self.evaluate_all(model,cases,step)
-        self.report.update(complete=True,completed_epochs=(step-epoch)//len(train),elapsed_seconds=perf_counter()-started)
+                if (step-epoch)%(20*len(bank))==0:
+                    self.evaluate_all(model,cases,step)
+        self.report.update(complete=True,completed_epochs=(step-epoch)//len(bank),elapsed_seconds=perf_counter()-started)
         self.save()
 
 
