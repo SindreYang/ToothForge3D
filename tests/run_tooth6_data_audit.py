@@ -122,6 +122,8 @@ def main() -> dict:
         original_condition_checks = 0
         jaw_present_count = 0
         view_valid_count = 0
+        scan_condition_count = Counter()
+        frame_mappings = defaultdict(Counter)
 
         for index in range(len(dataset)):
             row = dataset.reader[index]
@@ -131,6 +133,7 @@ def main() -> dict:
             group = int(groups[index])
             variant = int(row["variant_index"])
             source_case = int(row["source_case_index"])
+            frame_mappings[fdi][f"{int(row['jaw'])}:{int(row['target_position'])}"] += 1
             previous = group_fdi.setdefault(group, fdi)
             if previous != fdi:
                 errors["group_fdi_inconsistent"] += 1
@@ -148,6 +151,8 @@ def main() -> dict:
             }
             rows_by_fdi[fdi].append(item)
             if variant == 0:
+                scan_keys = [str(key) for key in np.asarray(row.get("scan_keys", [])).reshape(-1) if str(key)]
+                scan_condition_count[fdi] += len(scan_keys)
                 if index not in original_indices:
                     errors["original_not_in_accepted_manifest"] += 1
                 original_by_fdi[fdi].append(item)
@@ -211,6 +216,8 @@ def main() -> dict:
                     x["fdi"] == fdi and x["variant_index"] == 0 for x in selected_train
                 ),
                 "held_out_originals": sum(x["fdi"] == fdi for x in validation),
+                "scan_conditions": int(scan_condition_count[fdi]),
+                "frame_mappings": dict(frame_mappings[fdi]),
             }
 
         ready = (
@@ -236,6 +243,12 @@ def main() -> dict:
             "group_split": {
                 "train_groups": sorted(train_groups),
                 "validation_groups": sorted(validation_groups),
+            },
+            "audit": {
+                "ready_for_training": ready,
+                "quality_errors": dict(errors),
+                "per_fdi": per_fdi,
+                "scan_conditions": int(sum(scan_condition_count.values())),
             },
         }
         manifest_path = manifest_dir / "manifest.json"
@@ -263,6 +276,9 @@ def main() -> dict:
             "selected_training_variant_records": sum(
                 item["variant_index"] != 0 for item in selected_train
             ),
+            "selected_training_unique_source_groups": len(selected_groups),
+            "scan_condition_records": int(sum(scan_condition_count.values())),
+            "fdi_frame_mappings": {str(k): dict(v) for k, v in frame_mappings.items()},
             "held_out_original_records": len(validation),
             "train_source_groups": len(selected_groups),
             "validation_source_groups": len(validation_groups_selected),
