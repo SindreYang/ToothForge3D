@@ -37,10 +37,11 @@ TRAIN_PER_FDI = 50
 VAL_PER_FDI = 5
 PREP_SECONDS = 3600
 TRAIN_SECONDS = 5400
-STEPS = 60000
+STEPS = 12000
+CONTINUATION_RUN = "46395115546-1"
 REUSE_RUN = "46390218324-1"
 ORIGINAL_RUN = "46387404988-1"
-INITIAL_STEP = 6000
+INITIAL_STEP = 0
 
 
 def emit(**value):
@@ -338,9 +339,19 @@ def prepare_inputs(records,priors,out):
     save_json(out/"manifest.json",records)
 
 
-def load_inputs(row):
+def condition_arrays(row):
+    if "original_adapted" in row:
+        with np.load(row["original_adapted"],allow_pickle=False) as z:
+            data={k:z[k] for k in ("base","taper","target_points")}
+        with np.load(row["adapted"],allow_pickle=False) as z:
+            data.update({k:z[k] for k in z.files})
+        return data
     with np.load(row["adapted"],allow_pickle=False) as z:
-        return {k:tensor(z[k]) for k in z.files}
+        return {k:z[k] for k in z.files}
+
+
+def load_inputs(row):
+    return {k:tensor(v) for k,v in condition_arrays(row).items()}
 
 
 def predict(model,row,d):
@@ -368,7 +379,7 @@ def evaluate(model, rows, priors, out, label, strict=False):
         vertices=d["base"] if label=="prior" else predict(model,row,d)[0]
         p=sampled_prediction(vertices,prior,np.random.default_rng(SEED+i),4096)
         cd=float(chamfer(p,d["target_points"]).sqrt())
-        item={"fdi":row["fdi"],"chamfer_rms_mm":cd}
+        item={"fdi":row["fdi"],"mode":row.get("mode","full"),"chamfer_rms_mm":cd}
         if strict:
             v=vertices.cpu().numpy()
             line=d["margin"].cpu().numpy()
@@ -399,6 +410,18 @@ def evaluate(model, rows, priors, out, label, strict=False):
         scores.append(item)
     result={"event":"validation","label":label,"cases":len(scores),"mean_chamfer_rms_mm":float(np.mean([r["chamfer_rms_mm"] for r in scores])),
             "by_fdi":{str(f):float(np.mean([r["chamfer_rms_mm"] for r in scores if r["fdi"]==f])) for f in FDIS}}
+    if any("mode" in row for row in rows):
+        mode_stats={}
+        for mode in sorted({r["mode"] for r in scores}):
+            pool=[r for r in scores if r["mode"]==mode]
+            entry={"cases":len(pool),"rms_mm":float(np.mean([r["chamfer_rms_mm"] for r in pool]))}
+            if strict:
+                entry.update(topology_pass=sum(r["topology_pass"] for r in pool),
+                             geometry_pass=sum(r["geometry_pass"] for r in pool),
+                             max_margin_mm=max(r["margin_max_mm"] for r in pool))
+            mode_stats[mode]=entry
+        result["by_mode"]=mode_stats
+        result["mean_chamfer_rms_mm"]=float(np.mean([r["rms_mm"] for r in mode_stats.values()]))
     if strict:
         result.update(topology_pass=sum(r["topology_pass"] for r in scores),
                       geometry_pass=sum(r["geometry_pass"] for r in scores),
@@ -541,13 +564,24 @@ class BatchTrainer:
         self.edges={f:tensor(p.edges,torch.long) for f,p in priors.items()}
         # 全量小缓存优先放GPU；超过当前可用预算的1/4则保留CPU缓存按批上传。
         arrays={}
+        common={}
         for f in FDIS:
             for r in self.rows[f]:
+                if "original_adapted" in r:
+                    key=r["original_adapted"]
+                    if key not in common:
+                        with np.load(key,allow_pickle=False) as z:
+                            common[key]={k:z[k] for k in ("base","taper","target_points")}
                 with np.load(r["adapted"],allow_pickle=False) as z:
                     arrays[r["adapted"]]={k:z[k] for k in z.files}
-        cache_bytes=sum(a.nbytes for d in arrays.values() for a in d.values())
-        self.cache_device="cuda" if cache_bytes<budget*.25 else "cpu"
-        self.cache={key:{k:torch.as_tensor(a,device=self.cache_device) for k,a in d.items()} for key,d in arrays.items()}
+        cache_bytes=sum(a.nbytes for d in (*arrays.values(),*common.values()) for a in d.values())
+        self.cache_device="cuda" if cache_bytes<budget*.35 else "cpu"
+        common={key:{k:torch.as_tensor(a,device=self.cache_device) for k,a in d.items()} for key,d in common.items()}
+        self.cache={}
+        for f in FDIS:
+            for row in self.rows[f]:
+                self.cache[row["adapted"]]={**common.get(row.get("original_adapted"),{}),
+                    **{k:torch.as_tensor(a,device=self.cache_device) for k,a in arrays[row["adapted"]].items()}}
         emit(event="training_cache",device=self.cache_device,mib=round(cache_bytes/2**20,1),cases=len(arrays))
         del arrays
 
@@ -625,6 +659,173 @@ class BatchTrainer:
         return batches
 
 
+AUG_MODES=("line_only","full","md_positive","md_negative","bl_positive","bl_negative",
+    "radius_18","radius_12","radius_8","radius_4","missing_neighbor","sector_missing",
+    "random_half","sparse_128","sparse_32","noise_dropout","preparation_only","line_sparse","line_noise")
+MONITOR=("line_only","full","md_positive","md_negative","radius_8","sparse_32","noise_dropout","preparation_only","line_sparse","line_noise")
+
+
+def resample_margin(line):
+    line=np.asarray(line,np.float64)
+    if line.ndim!=2 or line.shape[1]!=3 or len(line)<8 or not np.isfinite(line).all():
+        raise ValueError("invalid ordered margin")
+    if np.linalg.norm(line[0]-line[-1])<1e-6:
+        line=line[:-1]
+    line=line[np.r_[True,np.linalg.norm(np.diff(line,axis=0),axis=1)>1e-7]]
+    if len(line)<8:
+        raise ValueError("invalid margin")
+    lengths=np.linalg.norm(np.roll(line,-1,axis=0)-line,axis=1)
+    if lengths.max()>max(2.,5*float(np.median(lengths))):
+        raise ValueError("large margin discontinuity")
+    return sample_line(line,np.arange(128)/128.).astype(np.float32)
+
+
+def augment_conditions(records,priors,source,out):
+    """构造真实扫描缺失及仅线输入；同源所有变体固定分组、固定目标冠。"""
+    from src.views import transform_points
+    root=out/"conditions"
+    root.mkdir()
+    counts=Counter()
+    rejected=Counter()
+    result=[]
+    start=perf_counter()
+    with Reader(str(source)) as reader:
+        for i,row in enumerate(records):
+            with np.load(row["adapted"],allow_pickle=False) as z:
+                original={k:z[k] for k in z.files}
+            rng=np.random.default_rng(SEED+i*7919)
+            scan=original["scan"]
+            xyz=scan[:,:3]
+            radius=np.linalg.norm(xyz,axis=1)
+            prep=None
+            try:
+                case=DentalCase(normalize_record(reader[row["source_index"]]))
+                ids=case.base_vertex_ids
+                if len(ids):
+                    ids=np.sort(rng.choice(ids,min(1024,len(ids)),replace=False))
+                    with np.load(row["path"],allow_pickle=False) as z:
+                        transform,center=z["world_to_local"],z["center"]
+                    normals=np.asarray(SindreMesh([case.vertices,case.faces]).vertex_normals,np.float32)[ids]
+                    prep=np.column_stack((transform_points(case.vertices[ids],transform)-center,
+                         normals@transform[:3,:3].T)).astype(np.float32)
+            except (ValueError,RuntimeError,TypeError,KeyError):
+                rejected["preparation_error"]+=1
+            seen=set()
+            for mode in AUG_MODES:
+                line=original["margin"].copy()
+                if mode.startswith("line_"):
+                    points=np.empty((0,6),np.float32)
+                    if mode=="line_sparse": line=resample_margin(line[::4])
+                    if mode=="line_noise": line=resample_margin(line+rng.normal(0,.02,line.shape))
+                elif mode=="preparation_only":
+                    if prep is None or not len(prep):
+                        rejected["preparation_unavailable"]+=1
+                        continue
+                    points=prep.copy()
+                elif not len(scan):
+                    rejected["empty_source_scan"]+=1
+                    continue
+                elif mode=="full": points=scan.copy()
+                elif mode=="md_positive": points=scan[xyz[:,0]>=-1.]
+                elif mode=="md_negative": points=scan[xyz[:,0]<=1.]
+                elif mode=="bl_positive": points=scan[xyz[:,1]>=-1.]
+                elif mode=="bl_negative": points=scan[xyz[:,1]<=1.]
+                elif mode.startswith("radius_"): points=scan[radius<=float(mode.split("_")[1])]
+                elif mode=="missing_neighbor":
+                    x=xyz[:,0]*rng.choice((-1.,1.))
+                    points=scan[~((x>2.)&(x<12.))]
+                elif mode=="sector_missing":
+                    theta=rng.uniform(-np.pi,np.pi)
+                    points=scan[xyz[:,:2]@np.array([np.cos(theta),np.sin(theta)])<=2.]
+                else:
+                    n={"random_half":len(scan)//2,"sparse_128":128,"sparse_32":32,
+                       "noise_dropout":len(scan)//3}[mode]
+                    points=scan[np.sort(rng.choice(len(scan),max(1,min(n,len(scan))),replace=False))].copy()
+                    if mode=="noise_dropout":
+                        points[:,:3]+=np.clip(rng.normal(0,.05,points[:,:3].shape),-.15,.15)
+                        points[:,3:]+=rng.normal(0,.05,points[:,3:].shape)
+                        points[:,3:]/=np.maximum(np.linalg.norm(points[:,3:],axis=1,keepdims=True),1e-8)
+                if not len(points) and not mode.startswith("line_"):
+                    rejected["empty_crop"]+=1
+                    continue
+                points=np.asarray(points,np.float32)
+                ordered=points[np.lexsort(points.T[::-1])] if len(points) else points
+                digest=hashlib.sha256(line.tobytes()+ordered.tobytes()).hexdigest()
+                if digest in seen:
+                    rejected["duplicate_condition"]+=1
+                    continue
+                seen.add(digest)
+                prior=priors[row["fdi"]]
+                payload={"scan":points,"margin":line}
+                if mode in ("line_sparse","line_noise"):
+                    base,taper,local=prior.adapt(line,points)
+                    payload.update(base=base,taper=taper)
+                else:
+                    base,taper=original["base"],original["taper"]
+                    if len(points):
+                        distance,index=cKDTree(points[:,:3]).query(base)
+                        local=np.column_stack((np.clip(points[index,:3]-base,-10.,10.)/10.,
+                                 np.minimum(distance,10.)/10.,np.ones(len(base)))).astype(np.float32)
+                    else:
+                        local=np.zeros((len(base),5),np.float32)
+                payload["local"]=local
+                if not all(np.isfinite(x).all() for x in payload.values()) or np.any(taper[prior.ring]!=0):
+                    raise ValueError("invalid augmented condition")
+                arc_parameter(base[prior.ring])
+                path=root/f"{i:03d}_{mode}.npz"
+                np.savez(path,**payload)
+                result.append({**row,"mode":mode,"condition_digest":digest,"original_adapted":row["adapted"],"adapted":str(path),"scan_count":len(points)})
+                counts[(row["split"],mode)]+=1
+            if (i+1)%20==0:
+                emit(event="augmentation_progress",originals=i+1,conditions=len(result),seconds=round(perf_counter()-start,2))
+    train=[r for r in result if r["split"]=="train"]
+    val=[r for r in result if r["split"]=="val"]
+    a,b={r["group"] for r in train},{r["group"] for r in val}
+    if len(a)!=200 or len(b)!=20 or a&b or len({(r["group"],r["condition_digest"]) for r in train})!=len(train):
+        raise ValueError("augmentation group/dedup gate")
+    save_json(out/"augmented_manifest.json",result)
+    emit(event="augmentation_complete",train_conditions=len(train),val_conditions=len(val),
+         original_train_groups=len(a),original_val_groups=len(b),group_overlap=0,
+         modes={split:{m:counts[(split,m)] for m in AUG_MODES} for split in ("train","val")},
+         rejected=dict(rejected),seconds=round(perf_counter()-start,2))
+    if len(train)<2000 or counts[("train","line_only")]!=200 or counts[("val","line_only")]!=20:
+        raise ValueError("at least 2000 unique conditions and all line-only cases required")
+    return train,val
+
+
+@torch.no_grad()
+def infer_line(fdi,margin_line,model_dir,*,scan_points=None,local_frame=None,device="cuda"):
+    """FDI+线即可调用，无需Mesh。无方向时假设输入为标准牙科坐标，不能保证任意世界朝向。"""
+    from src.views import transform_points,get_world_to_local_transform
+    if fdi not in FDIS: raise ValueError("unsupported FDI")
+    world=resample_margin(margin_line)
+    frame=np.eye(3,dtype=np.float32) if local_frame is None else np.asarray(local_frame,np.float32)
+    transform=get_world_to_local_transform(world.mean(0),frame)
+    line=transform_points(world,transform).astype(np.float32)
+    scan=np.empty((0,6),np.float32) if scan_points is None else np.asarray(scan_points,np.float32).copy()
+    if scan.ndim!=2 or scan.shape[1]!=6 or not np.isfinite(scan).all(): raise ValueError("invalid scan")
+    if len(scan):
+        scan[:,:3]=transform_points(scan[:,:3],transform)
+        scan[:,3:]=scan[:,3:]@frame
+    root=Path(model_dir)
+    with np.load(root/f"prior_{fdi}.npz",allow_pickle=False) as z:
+        prior=Prior(z["vertices"],z["faces"],z["margin"])
+    base,taper,local=prior.adapt(line,scan)
+    model=Molar6Model().to(device)
+    model.load_state_dict(torch.load(root/"best.pt",map_location=device,weights_only=True)["model"],strict=True)
+    model.eval()
+    args=[torch.as_tensor(x,device=device,dtype=torch.float32) for x in (base,taper,local,line,scan)]
+    pred,_=model(*args,torch.tensor(FDIS.index(fdi),device=device))
+    v=pred.cpu().numpy()
+    CrownFDG.get_mesh_quality(v,prior.f)
+    error=float(max(line_distance(sample_line(line,np.arange(512)/512.),v[prior.ring]).max(),
+                 line_distance(sample_line(v[prior.ring],np.arange(512)/512.),line).max()))
+    if error>.25: raise ValueError("margin gate")
+    return {"vertices":transform_points(v,np.linalg.inv(transform)),"faces":prior.f,"fdi":fdi,
+            "margin_max_mm":error,"orientation_verified":False,"frame_supplied":local_frame is not None,
+            "research_only":True}
+
+
 def main():
     random.seed(SEED)
     np.random.seed(SEED)
@@ -644,28 +845,44 @@ def main():
     emit(event="gpu",gpu=torch.cuda.get_device_name(0),budget_mib=round(budget/2**20,1))
     converter=CrownFDG(FDGConfig(resolution=128))
     records,priors=reuse_prepared(out,converter)
-    train=[r for r in records if r["split"]=="train"]
-    val=[r for r in records if r["split"]=="val"]
+    train,all_val=augment_conditions(records,priors,source,out)
+    val=[r for r in all_val if r["mode"] in MONITOR]
     model=Molar6Model().cuda()
-    previous=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"/REUSE_RUN/"molar6"
-    initial=torch.load(previous/"last.pt",map_location="cpu",weights_only=True)
-    historical_best=torch.load(previous/"best.pt",map_location="cpu",weights_only=True)
-    if initial["step"]!=INITIAL_STEP or historical_best["step"]>INITIAL_STEP or tuple(initial["fdi"])!=FDIS or tuple(historical_best["fdi"])!=FDIS:
-        raise ValueError("wrong prior checkpoint")
-    model.load_state_dict(initial["model"],strict=True)
-    shutil.copy2(previous/"best.pt",out/"best.pt")
-    emit(event="resume_verified",source_step=initial["step"],historical_best_step=historical_best["step"],optimizer_restored=False)
-    baseline=evaluate(model,val,priors,out,"prior",strict=True)
-    resumed=evaluate(model,val,priors,out,"resume_6000")
+    runs=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"
+    previous=runs/CONTINUATION_RUN
+    complete=[]
+    previous_log=previous/"molar6.log"
+    if previous_log.is_file():
+        for line in previous_log.read_text(encoding="utf-8",errors="replace").splitlines():
+            if line.startswith("MOLAR6 {"):
+                event=json.loads(line[7:])
+                if event.get("event")=="complete": complete.append(event)
+    # 旧续训若未成功完成，显式回退前一轮已完成的最佳权重。
+    prior_seconds=233.18+sum(float(x["seconds"]) for x in complete)
+    if not complete and previous_log.is_file():
+        prior_seconds+=5400. # 保守计入未确认续训的全部上限
+    remaining=min(TRAIN_SECONDS,36000-prior_seconds-60.)
+    if remaining<=0: raise RuntimeError("training budget exhausted")
+    previous_root=(previous if complete else runs/REUSE_RUN)/"molar6"
+    historical_best=torch.load(previous_root/"best.pt",map_location="cpu",weights_only=True)
+    if tuple(historical_best["fdi"])!=FDIS: raise ValueError("wrong prior checkpoint")
+    model.load_state_dict(historical_best["model"],strict=True)
+    emit(event="resume_verified",source_step=historical_best["step"],source_run=CONTINUATION_RUN if complete else REUSE_RUN,
+         optimizer_restored=False,prior_seconds=prior_seconds)
+    baseline=evaluate(model,val,priors,out,"initial_robust")
+    resumed=baseline
+    torch.save({"model":model.state_dict(),"step":0,"fdi":FDIS,"val_chamfer_rms_mm":baseline,
+                "source_step":historical_best["step"]},out/"best.pt")
     trainer=BatchTrainer(model,train,priors,budget)
     trainer.tune()
-    emit(event="training_started",initial_step=INITIAL_STEP,steps=STEPS,additional_steps=STEPS-INITIAL_STEP,seconds_limit=TRAIN_SECONDS,
+    emit(event="training_started",initial_step=INITIAL_STEP,steps=STEPS,additional_steps=STEPS-INITIAL_STEP,seconds_limit=remaining,
+         train_conditions=len(train),val_conditions=len(all_val),monitor_conditions=len(val),
          batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()},**gpu_utilization())
     optim=torch.optim.AdamW(model.parameters(),lr=3e-4,weight_decay=1e-4)
     rng=np.random.default_rng(SEED+INITIAL_STEP)
     started=perf_counter()
-    best=float(historical_best["val_chamfer_rms_mm"])
-    best_step=int(historical_best["step"])
+    best=baseline
+    best_step=0
     losses=[]
     pending=[]
     seen=0
@@ -691,7 +908,7 @@ def main():
                  peak_allocated_mib=round(torch.cuda.max_memory_allocated()/2**20,1),
                  **gpu_utilization())
             losses.clear()
-        timed_out=perf_counter()-started>=TRAIN_SECONDS
+        timed_out=perf_counter()-started>=remaining
         if step==INITIAL_STEP+1 or step%2000==0 or timed_out or step==STEPS:
             score=evaluate(model,val,priors,out,f"step_{step}")
             checkpoint={"model":model.state_dict(),"step":step,"fdi":FDIS,"method":"template_deformation_v1",
@@ -703,28 +920,27 @@ def main():
         if timed_out:
             break
     model.load_state_dict(torch.load(out/"best.pt",map_location="cuda",weights_only=True)["model"],strict=True)
+    training_seconds=perf_counter()-started
     evaluate(model,val,priors,out,"best",strict=True)
-    # 真实无设计冠入口，分别验收四牙位的坐标恢复和输出门禁。
+    # 真正无Mesh的仅线入口验收；不借用目标冠或邻牙。
     infer_ok=Counter()
-    with Reader(str(source)) as reader:
-        for row in val:
-            raw=normalize_record(reader[row["source_index"]])
-            original=DentalCase(raw)
-            inputs={k:v for k,v in raw.items() if k not in ("design_mesh","size_mm","view_features","view_mask","view_scale_mm")}
-            inputs.update(target_fdi=row["fdi"],margin_line=original.margin_source_points)
-            try:
-                prediction=infer(inputs,out)
-                SindreMesh([prediction["vertices"],prediction["faces"]]).save(str(out/f"world_{row['fdi']}_{infer_ok[row['fdi']]:02d}.ply"))
-                infer_ok[row["fdi"]]+=1
-            except (ValueError,RuntimeError,TypeError,KeyError):
-                pass
-    emit(event="scan_only_inference",passed=sum(infer_ok.values()),tested=len(val),
-         by_fdi={str(f):infer_ok[f] for f in FDIS},
-         explicit_margin_cases=sum(r["margin_explicit"] for r in val))
-    emit(event="complete",train_cases=len(train),val_cases=len(val),steps=step,best_step=best_step,
+    for row in val:
+        if row["mode"]!="line_only": continue
+        with np.load(row["adapted"],allow_pickle=False) as z:
+            line=z["margin"]
+        try:
+            prediction=infer_line(row["fdi"],line,out)
+            SindreMesh([prediction["vertices"],prediction["faces"]]).save(str(out/f"line_only_{row['fdi']}_{infer_ok[row['fdi']]:02d}.ply"))
+            infer_ok[row["fdi"]]+=1
+        except (ValueError,RuntimeError,TypeError,KeyError):
+            pass
+    emit(event="line_only_inference",passed=sum(infer_ok.values()),tested=20,
+         by_fdi={str(f):infer_ok[f] for f in FDIS},orientation="canonical_frame_only")
+    emit(event="complete",train_cases=200,val_cases=20,train_conditions=len(train),val_conditions=len(all_val),steps=step,best_step=best_step,
          cases_seen=seen,initial_step=INITIAL_STEP,additional_steps=step-INITIAL_STEP,
          batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()},
-         resumed_chamfer_rms_mm=resumed,prior_chamfer_rms_mm=baseline,best_chamfer_rms_mm=best,seconds=round(perf_counter()-started,2),
+         resumed_chamfer_rms_mm=resumed,prior_chamfer_rms_mm=baseline,best_chamfer_rms_mm=best,seconds=round(training_seconds,2),
+         cumulative_training_seconds=round(prior_seconds+training_seconds,2),
          research_only=True,output=str(out))
 
 
