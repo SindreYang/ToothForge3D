@@ -16,7 +16,7 @@ concurrency:
 jobs:
   real-regression:
     # Only this trusted internal branch (never fork PRs).
-    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'feat/scan-only-fdg-pipeline' || github.head_ref == 'feat/fdg-single-case-fit')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'feat/scan-only-fdg-pipeline' || github.head_ref == 'feat/fdg-single-case-fit' || github.head_ref == 'feat/wide-fdg-500-epochs')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 1440
     env:
@@ -100,7 +100,7 @@ jobs:
             reconstruct_only=true
           fi
           single_case_only=false
-          if git log -1 --format=%B | grep -Fxq '[single-case-fit]' || [[ "${GITHUB_HEAD_REF:-}" == "feat/fdg-single-case-fit" ]]; then
+          if git log -1 --format=%B | grep -Fxq '[single-case-fit]' || [[ "${GITHUB_HEAD_REF:-}" == "feat/fdg-single-case-fit" || "${GITHUB_HEAD_REF:-}" == "feat/wide-fdg-500-epochs" ]]; then
             model_only=true
             single_case_only=true
             persist_only=false
@@ -632,13 +632,20 @@ jobs:
           set -euo pipefail
           bash .github/scripts/prepare_ptv3_wheels.sh
           "$TF_PYTHON" -m py_compile tests/run_single_case_fit.py
+          if [[ "${GITHUB_HEAD_REF:-}" == "feat/wide-fdg-500-epochs" ]]; then
+            "$TF_PYTHON" -m py_compile tests/run_wide_fdg_500.py
+          fi
           "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
       - name: Single-case fitting and threshold comparison
         if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true' && steps.setup.outputs.mesh_repair != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          "$TF_PYTHON" -u -m tests.run_single_case_fit 2>&1 | tee "$TF_RESULTS/single_case.log"
+          if [[ "${GITHUB_HEAD_REF:-}" == "feat/wide-fdg-500-epochs" ]]; then
+            "$TF_PYTHON" -u -m tests.run_wide_fdg_500 2>&1 | tee "$TF_RESULTS/wide_fdg_500.log"
+          else
+            "$TF_PYTHON" -u -m tests.run_single_case_fit 2>&1 | tee "$TF_RESULTS/single_case.log"
+          fi
 
       - name: Select representative real crown priors (local only)
         if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection == 'true'
