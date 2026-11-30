@@ -1,4 +1,4 @@
-"""第25轮：交线正样本损失单因素消融。
+"""第26轮：偏移饱和梯度辅助监督单因素消融。
 
 沿用现有 WSL2 回归入口、缓存及 SindrePy checkpoint；仅研究，不做网格修复。
 """
@@ -85,6 +85,7 @@ class WideFDGModel(LightFDGModel):
             flags = flags + residual[...,1:4]
         return {"fine_logits":fine,
                 "dual_offsets":torch.sigmoid(raw[...,1:4])*2.0-.5,
+                "offset_logits":raw[...,1:4],
                 "intersected_logits":flags}
 
 
@@ -141,14 +142,14 @@ class MultiCaseExperiment:
         self.project,self.source,self.output = project,source,output
         self.output.mkdir(parents=True,exist_ok=True)
         self.report = {
-            "stage":"spatial_condition_ablation","experiment":"spatial_intersection_recall_ablation",
+            "stage":"spatial_condition_ablation","experiment":"spatial_offset_logit_ablation",
             "research_only":True,"complete":False,"seed":1024,
-            "initial_checkpoint":"outputs/regression/runs/46315926300-1/fine_recall_46000.pt",
-            "initial_step":46000,"steps":12000,"batch_size":1,"query_count":32768,
+            "initial_checkpoint":"outputs/regression/runs/46326170083-1/intersection_recall_58000.pt",
+            "initial_step":58000,"steps":12000,"batch_size":1,"query_count":32768,
             "jaw_points":4096,"head_lr":3e-4,"backbone_lr":3e-5,"precision":"float32",
             "query_seed":155024,"augment":False,"coarse_threshold":.5,"fine_threshold":.5,
             "manifest":"outputs/regression/runs/46278601185-1/multi_case_manifest.json",
-            "arms":["intersection_control","intersection_recall"],"results":[]}
+            "arms":["offset_control","offset_logit"],"offset_logit_weight":.25,"results":[]}
         self.mc = LightFDGConfig()
         self.converter = CrownFDG(FDGConfig(resolution=self.mc.resolution,padding_ratio=self.mc.padding_ratio))
 
@@ -380,16 +381,27 @@ class MultiCaseExperiment:
         fine_loss = (fine_positive*F.softplus(-fine[:n]).mean()+F.softplus(fine[n:]).mean())/(fine_positive+1.)
         flags = out["intersected_logits"].float()
         truth = self.flags.float()
-        flag_positive = 2. if self.arm=="intersection_recall" else 1.
+        flag_positive = 2.
         flag_weights = 1. + (flag_positive-1.)*truth
         flag_loss = (F.binary_cross_entropy_with_logits(flags[:n],truth,reduction="none")*flag_weights).sum()/flag_weights.sum().clamp_min(1.)+.1*F.softplus(flags[n:]).mean()
         offsets = out["dual_offsets"][:n].float()
         offset_loss = F.smooth_l1_loss(offsets,self.offsets.float(),beta=.1)
+        # 辅助监督作用于sigmoid之前的logits，避免严重预测误差时梯度被sigmoid压缩。
+        # 连续软目标使用原解码映射的逆归一化，越界目标单独记录，不用裁剪掩盖误差。
+        target_probability = (self.offsets.float()+.5)*.5
+        valid = (target_probability>=0.) & (target_probability<=1.)
+        raw_offset = out["offset_logits"][:n].float()
+        target_probability = target_probability.clamp(0.,1.)
+        offset_logit_loss = (F.binary_cross_entropy_with_logits(
+            raw_offset,target_probability,reduction="none")*valid).sum()/valid.sum().clamp_min(1)
+        offset_weight = self.report["offset_logit_weight"] if self.arm=="offset_logit" else 0.
         _,normal,_,_ = self.geometry_terms(offsets)
         size_prior = F.smooth_l1_loss(cache["predicted_size"].float(),self.batch["size"].float(),beta=.2)
-        total = coarse_loss+fine_loss+flag_loss+offset_loss+.1*normal+.4*size_prior
+        total = coarse_loss+fine_loss+flag_loss+offset_loss+offset_weight*offset_logit_loss+.1*normal+.4*size_prior
         return total,{"coarse":coarse_loss,"fine":fine_loss,"intersection":flag_loss,
-                      "offset":offset_loss,"normal":normal,"size_prior":size_prior,
+                      "offset":offset_loss,"offset_logit_bce":offset_logit_loss,
+                      "offset_target_out_of_range":1.-valid.float().mean(),
+                      "normal":normal,"size_prior":size_prior,
                       "offset_mae":(offsets-self.offsets).abs().mean()}
 
     @torch.no_grad()
@@ -514,6 +526,10 @@ class MultiCaseExperiment:
             scans.append((inside,present))
         for case in train:
             self.prepare_case(case)
+        self.emit({"event":"offset_target_range","splits":{split:{"min":min(float(x["sample"]["fdg_offsets"].min()) for x in cases if x["split"]==split),
+            "max":max(float(x["sample"]["fdg_offsets"].max()) for x in cases if x["split"]==split),
+            "outside_count":sum(int(((x["sample"]["fdg_offsets"]<-.5)|(x["sample"]["fdg_offsets"]>1.5)).sum()) for x in cases if x["split"]==split),
+            "total_components":sum(x["sample"]["fdg_offsets"].numel() for x in cases if x["split"]==split)} for split in ("train","holdout","extra_holdout")}})
         self.emit({"event":"manifest_verified","train_cases":len(train),"holdout_cases":len(held),
                    "group_overlap":0,"scan_present_cases":sum(p for n,p in scans),
                    "scan_nonempty_in_frame":sum(n>0 for n,p in scans),
@@ -535,8 +551,9 @@ class MultiCaseExperiment:
                                       model,strict=True,map_location="cpu")
         if epoch!=self.report["initial_step"] or not np.isfinite(initial_loss):
             raise ValueError("wrong initial checkpoint")
-        self.emit({"event":"intersection_loss_ablation","arm":self.arm,
-                   "coarse_positive_weight":20., "fine_positive_weight":2., "intersection_positive_weight":2. if self.arm=="intersection_recall" else 1.,
+        self.emit({"event":"offset_loss_ablation","arm":self.arm,
+                   "coarse_positive_weight":20.,"fine_positive_weight":2.,"intersection_positive_weight":2.,
+                   "offset_smooth_l1_weight":1.,"offset_logit_weight":self.report["offset_logit_weight"] if self.arm=="offset_logit" else 0.,
                    "strict_checkpoint":True})
         self.emit({"event":"initialization_verified","arm":self.arm,"source_step":epoch,
                    "initial_loss":float(initial_loss),"parameters":sum(p.numel() for p in model.parameters())})
@@ -583,8 +600,9 @@ class MultiCaseExperiment:
                                     "model_class":type(model).__name__,"feature_sampling":"trilinear",
                                     "offset_fourier":True,"offset_capacity":True,"class_capacity":True,
                                     "wide_hidden":256,"wide_layers":4,"class_hidden":256,"class_layers":4,
-                                    "experiment":"spatial_intersection_recall_ablation","research_only":True,
+                                    "experiment":"spatial_offset_logit_ablation","research_only":True,
                                     "arm":self.arm,"source_step":self.report["initial_step"],
+                                    "offset_logit_weight":self.report["offset_logit_weight"] if self.arm=="offset_logit" else 0.,
                                     "initial_checkpoint":self.report["initial_checkpoint"],
                                     "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
                 self.evaluate_all(model,cases if step==epoch+self.report["steps"] else monitor,step)
