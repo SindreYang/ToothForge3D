@@ -16,7 +16,7 @@ concurrency:
 jobs:
   real-regression:
     # Only this trusted internal branch (never fork PRs).
-    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/scan-only-fdg-pipeline') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'feat/scan-only-fdg-pipeline' || github.head_ref == 'feat/meshlib-sdf-tooth-crown-test-main')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 1440
     env:
@@ -24,7 +24,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
       MPLBACKEND: Agg
       GIT_TERMINAL_PROMPT: "0"
-      SINDRE_SHA: 5c872863b8ae96464a8924356cac12337db1445c
+      SINDRE_SHA: b5bca64ccc48e3f3d02494848dc1febd93297010
       LOCAL_PROJECT: ${{ vars.TOOTHFORGE_LOCAL_PROJECT }}
       LOCAL_SINDRE: ${{ vars.SINDREPY_LOCAL_PROJECT }}
     steps:
@@ -45,8 +45,10 @@ jobs:
           results="$root/runs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           umask 077
           mkdir -p "$results"
-          # 先迁移已结束的历史回归，不重新计算或复制大数据库。
-          "$python" -c 'import sys; from pathlib import Path; sys.path.insert(0,"scripts"); from wsl2_data import ResultStore; ResultStore(Path(sys.argv[1])).archive_completed()' "$project"
+          # MeshLib 几何实验依赖固定历史病例路径，实验期间不归档或移动任何历史结果。
+          if ! git log -1 --format=%B | grep -Fxq '[meshlib-sdf-test]'; then
+            "$python" -c 'import sys; from pathlib import Path; sys.path.insert(0,"scripts"); from wsl2_data import ResultStore; ResultStore(Path(sys.argv[1])).archive_completed()' "$project"
+          fi
           # 本次仅持久化历史结果的提交不需要重复运行真实病例。
           persist_only=false
           if git log -1 --format=%B | grep -Fxq '[persist-results]'; then
@@ -99,6 +101,20 @@ jobs:
             model_only=true
             reconstruct_only=true
           fi
+          meshlib_sdf_test=false
+          if git log -1 --format=%B | grep -Fxq '[meshlib-sdf-test]'; then
+            meshlib_sdf_test=true
+            persist_only=true
+            diagnostic_only=false
+            model_only=false
+            loss_only=false
+            train_only=false
+            infer_only=false
+            formal_only=false
+            reconstruct_only=false
+          fi
+          echo "meshlib_sdf_test=$meshlib_sdf_test" >> "$GITHUB_OUTPUT"
+          echo "persist_only=$persist_only" >> "$GITHUB_OUTPUT"
           echo "reconstruct_only=$reconstruct_only" >> "$GITHUB_OUTPUT"
           echo "formal_only=$formal_only" >> "$GITHUB_OUTPUT"
           echo "infer_only=$infer_only" >> "$GITHUB_OUTPUT"
@@ -125,7 +141,11 @@ jobs:
           fi
           if [[ -d "$dep/sindre" ]] && git -C "$dep" rev-parse --git-dir >/dev/null 2>&1; then
             if ! git -C "$dep" cat-file -e "$SINDRE_SHA^{commit}" 2>/dev/null; then
-              git -C "$dep" fetch --no-tags origin refs/heads/feat/scan-only-arch-frame >>"$results/setup.log" 2>&1 || { echo "::error::Cannot fetch SindrePy PR #73 with existing runner credentials."; exit 1; }
+              git -C "$dep" fetch --no-tags origin refs/heads/feat/meshlib-bvh-sdf-remesh >>"$results/setup.log" 2>&1 || { echo "::error::Cannot fetch the MeshLib SindrePy branch with existing runner credentials."; exit 1; }
+            fi
+            if ! git -C "$dep" cat-file -e "$SINDRE_SHA^{commit}" 2>/dev/null; then
+              echo "::error::Pinned SindrePy commit is unavailable after fetching the MeshLib branch."
+              exit 1
             fi
             git -C "$dep" archive "$SINDRE_SHA" | tar -xf - -C "$snapshot"
           else
@@ -147,7 +167,7 @@ jobs:
           fi
           export PYTHONPATH="$GITHUB_WORKSPACE:$snapshot${PYTHONPATH:+:$PYTHONPATH}"
           export SINDRE_SNAPSHOT="$snapshot"
-          "$python" -c 'import sys, pathlib, os, torch, sindre; from sindre.utils3d import DentalArchFrame; assert pathlib.Path(sindre.__file__).resolve().is_relative_to(pathlib.Path(os.environ["SINDRE_SNAPSHOT"]).resolve()), "SindrePy import is not the pinned snapshot"; print("Python", sys.version.split()[0], "PyTorch", torch.__version__, "CUDA available:", torch.cuda.is_available()); assert torch.cuda.is_available(), "CUDA unavailable in existing WSL2 venv"; print("GPU:", torch.cuda.get_device_name(0))'
+          "$python" -c 'import sys, pathlib, os, torch, sindre; from sindre.utils3d import remesh_by_meshlib_bvh; assert callable(remesh_by_meshlib_bvh); assert pathlib.Path(sindre.__file__).resolve().is_relative_to(pathlib.Path(os.environ["SINDRE_SNAPSHOT"]).resolve()), "SindrePy import is not the pinned snapshot"; print("Python", sys.version.split()[0], "PyTorch", torch.__version__, "CUDA available:", torch.cuda.is_available()); assert torch.cuda.is_available(), "CUDA unavailable in existing WSL2 venv"; print("GPU:", torch.cuda.get_device_name(0))'
           {
             echo "TF_PROJECT=$project"
             echo "TF_CASE_CACHE=$root/case_cache"
@@ -157,6 +177,19 @@ jobs:
             echo "SINDRE_SNAPSHOT=$snapshot"
             echo "PYTHONPATH=$PYTHONPATH"
           } >> "$GITHUB_ENV"
+      # [meshlib-sdf-test] This commit runs only the local geometry experiment.
+      - name: Run MeshLib BVH SDF regression on FDI 36 (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.meshlib_sdf_test == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -m pytest -q --tb=short "$SINDRE_SNAPSHOT/test/test_meshlib_bvh_remesh.py"
+          cmd=("$TF_PYTHON" -u "$GITHUB_WORKSPACE/tests/run_meshlib_sdf_remesh.py")
+          if command -v xvfb-run >/dev/null && [[ -z "${DISPLAY:-}" ]]; then
+            cmd=(xvfb-run -a "${cmd[@]}")
+          fi
+          "${cmd[@]}"
+
       - name: Build and persist project CUDA wheels (serial compilation)
         id: native
         if: steps.setup.outputs.persist_only != 'true' && steps.setup.outputs.diagnostic_only != 'true' && steps.setup.outputs.model_only != 'true'
