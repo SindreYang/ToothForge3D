@@ -37,8 +37,10 @@ TRAIN_PER_FDI = 50
 VAL_PER_FDI = 5
 PREP_SECONDS = 3600
 TRAIN_SECONDS = 5400
-STEPS = 6000
-REUSE_RUN = "46387404988-1"
+STEPS = 60000
+REUSE_RUN = "46390218324-1"
+ORIGINAL_RUN = "46387404988-1"
+INITIAL_STEP = 6000
 
 
 def emit(**value):
@@ -471,6 +473,7 @@ def reuse_prepared(out,converter):
               ("numpy_json_type","is not JSON serializable")) if any(phrase in line for line in old)]
         emit(event="previous_failure_diagnostic",frames=frames[-8:],exception_type=errors[-1] if errors else None,known_signatures=known)
     root=previous/"molar6"
+    original_root=previous.parent/ORIGINAL_RUN/"molar6"
     records=json.loads((root/"manifest.json").read_text(encoding="utf-8"))
     counts=Counter((r["fdi"],r["split"]) for r in records)
     if len(records)!=220 or len({r["group"] for r in records})!=220 or len({r["mesh_digest"] for r in records})!=220:
@@ -487,7 +490,7 @@ def reuse_prepared(out,converter):
         shutil.copy2(path,out/path.name)
     for row in records:
         path,adapted=Path(row["path"]),Path(row["adapted"])
-        if not path.resolve().is_relative_to((root/"cases").resolve()) or not adapted.resolve().is_relative_to((root/"adapted").resolve()):
+        if not path.resolve().is_relative_to((original_root/"cases").resolve()) or not adapted.resolve().is_relative_to((root/"adapted").resolve()):
             raise ValueError("unexpected cached path")
         prior=priors[row["fdi"]]
         with np.load(path,allow_pickle=False) as z,np.load(adapted,allow_pickle=False) as a:
@@ -503,8 +506,8 @@ def reuse_prepared(out,converter):
                 raise ValueError("cached boundary not fixed")
     emit(event="cached_data_verified",train=200,val=20,group_overlap=0,duplicate_mesh_overlap=0,
          priors=4,adapted=220,source_run=REUSE_RUN)
-    # 保留原始病例和模板，按修正的弧长映射重算轻量适配缓存。
-    prepare_inputs(records,priors,out)
+    # 续训严格使用上一轮已经通过边界验证的缓存，不重新适配。
+    save_json(out/"manifest.json",records)
     minimum=float("inf")
     for row in records:
         with np.load(row["adapted"],allow_pickle=False) as a:
@@ -644,22 +647,30 @@ def main():
     train=[r for r in records if r["split"]=="train"]
     val=[r for r in records if r["split"]=="val"]
     model=Molar6Model().cuda()
-    emit(event="baseline_started",cases=len(val))
+    previous=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"/REUSE_RUN/"molar6"
+    initial=torch.load(previous/"last.pt",map_location="cpu",weights_only=True)
+    historical_best=torch.load(previous/"best.pt",map_location="cpu",weights_only=True)
+    if initial["step"]!=INITIAL_STEP or historical_best["step"]>INITIAL_STEP or tuple(initial["fdi"])!=FDIS or tuple(historical_best["fdi"])!=FDIS:
+        raise ValueError("wrong prior checkpoint")
+    model.load_state_dict(initial["model"],strict=True)
+    shutil.copy2(previous/"best.pt",out/"best.pt")
+    emit(event="resume_verified",source_step=initial["step"],historical_best_step=historical_best["step"],optimizer_restored=False)
     baseline=evaluate(model,val,priors,out,"prior",strict=True)
+    resumed=evaluate(model,val,priors,out,"resume_6000")
     trainer=BatchTrainer(model,train,priors,budget)
     trainer.tune()
-    emit(event="training_started",steps=STEPS,seconds_limit=TRAIN_SECONDS,
+    emit(event="training_started",initial_step=INITIAL_STEP,steps=STEPS,additional_steps=STEPS-INITIAL_STEP,seconds_limit=TRAIN_SECONDS,
          batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()},**gpu_utilization())
     optim=torch.optim.AdamW(model.parameters(),lr=3e-4,weight_decay=1e-4)
-    rng=np.random.default_rng(SEED)
+    rng=np.random.default_rng(SEED+INITIAL_STEP)
     started=perf_counter()
-    best=float("inf")
-    best_step=0
+    best=float(historical_best["val_chamfer_rms_mm"])
+    best_step=int(historical_best["step"])
     losses=[]
     pending=[]
     seen=0
     torch.cuda.reset_peak_memory_stats()
-    for step in range(1,STEPS+1):
+    for step in range(INITIAL_STEP+1,STEPS+1):
         if not pending:
             pending=trainer.epoch(rng)
         rows=pending.pop()
@@ -673,7 +684,7 @@ def main():
         torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
         optim.step()
         losses.append(float(loss.detach()))
-        if step==1 or step%100==0:
+        if step==INITIAL_STEP+1 or step%100==0:
             elapsed=perf_counter()-started
             emit(event="training",step=step,loss=float(np.mean(losses)),seconds=round(elapsed,2),
                  cases_seen=seen,cases_per_second=round(seen/max(elapsed,1e-6),2),
@@ -681,10 +692,10 @@ def main():
                  **gpu_utilization())
             losses.clear()
         timed_out=perf_counter()-started>=TRAIN_SECONDS
-        if step in (1,500) or step%1000==0 or timed_out or step==STEPS:
+        if step==INITIAL_STEP+1 or step%2000==0 or timed_out or step==STEPS:
             score=evaluate(model,val,priors,out,f"step_{step}")
             checkpoint={"model":model.state_dict(),"step":step,"fdi":FDIS,"method":"template_deformation_v1",
-                        "val_chamfer_rms_mm":score}
+                        "val_chamfer_rms_mm":score,"optimizer":optim.state_dict()}
             torch.save(checkpoint,out/"last.pt")
             if score<best:
                 best,best_step=score,step
@@ -711,8 +722,9 @@ def main():
          by_fdi={str(f):infer_ok[f] for f in FDIS},
          explicit_margin_cases=sum(r["margin_explicit"] for r in val))
     emit(event="complete",train_cases=len(train),val_cases=len(val),steps=step,best_step=best_step,
-         cases_seen=seen,batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()},
-         prior_chamfer_rms_mm=baseline,best_chamfer_rms_mm=best,seconds=round(perf_counter()-started,2),
+         cases_seen=seen,initial_step=INITIAL_STEP,additional_steps=step-INITIAL_STEP,
+         batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()},
+         resumed_chamfer_rms_mm=resumed,prior_chamfer_rms_mm=baseline,best_chamfer_rms_mm=best,seconds=round(perf_counter()-started,2),
          research_only=True,output=str(out))
 
 
