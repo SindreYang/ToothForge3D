@@ -254,7 +254,7 @@ jobs:
           "$TF_PYTHON" -m tests.diagnose_remaining >"$TF_RESULTS/diagnostic.log" 2>&1
           cat "$TF_RESULTS/diagnostic_aggregate.json"
       - name: Stage 2 model acceptance using checked local data
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true' && steps.setup.outputs.formal_only != 'true' && steps.setup.outputs.reconstruct_only != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true' && steps.setup.outputs.formal_only != 'true' && steps.setup.outputs.reconstruct_only != 'true' && steps.setup.outputs.tooth6_audit != 'true'
         shell: bash
         run: |
           set -euo pipefail
