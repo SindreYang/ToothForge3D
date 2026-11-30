@@ -1,0 +1,458 @@
+"""第一磨牙专模研究：扫描条件驱动的保边界模板变形；不使用FDG解码。
+
+病例、源索引、模型权重与网格均只保存于自托管主机。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+from collections import Counter
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import torch
+from torch import nn
+from scipy.sparse import coo_matrix, diags
+from scipy.sparse.linalg import splu
+from scipy.spatial import cKDTree
+
+from sindre.lmdb import Reader
+from sindre.utils3d.sindremesh import SindreMesh
+from process import DentalCase
+from process.extract_simple import get_target_fdi
+from src.utils import CrownFDG, FDGConfig, _validate_training_frame
+
+
+FDIS = (16, 26, 36, 46)
+SEED = 1024
+TRAIN_PER_FDI = 50
+VAL_PER_FDI = 5
+PREP_SECONDS = 3600
+TRAIN_SECONDS = 5400
+STEPS = 6000
+
+
+def emit(**value):
+    print("MOLAR6 " + json.dumps(value, ensure_ascii=False, allow_nan=False), flush=True)
+
+
+def save_json(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def ring_indices(faces):
+    """从唯一开放环按拓扑顺序获取顶点，拒绝分叉/多环。"""
+    e = np.sort(np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])), axis=1)
+    edges, count = np.unique(e, axis=0, return_counts=True)
+    boundary = edges[count == 1]
+    adj = {}
+    for a, b in boundary:
+        adj.setdefault(int(a), []).append(int(b))
+        adj.setdefault(int(b), []).append(int(a))
+    if not adj or any(len(v) != 2 for v in adj.values()):
+        raise ValueError("invalid boundary")
+    start = min(adj)
+    loop = [start]
+    prev, cur = start, adj[start][0]
+    while cur != start:
+        if cur in loop or len(loop) >= len(adj):
+            raise ValueError("invalid loop traversal")
+        loop.append(cur)
+        nxt = adj[cur][0] if adj[cur][1] == prev else adj[cur][1]
+        prev, cur = cur, nxt
+    if len(loop) != len(adj):
+        raise ValueError("multiple boundaries")
+    return np.asarray(loop), edges
+
+
+def arc_parameter(line):
+    lengths = np.linalg.norm(np.roll(line, -1, axis=0)-line, axis=1)
+    if (lengths < 1e-8).any():
+        raise ValueError("degenerate line")
+    return np.r_[0., np.cumsum(lengths[:-1])] / lengths.sum()
+
+
+def sample_line(line, u):
+    t = np.r_[arc_parameter(line), 1.]
+    closed = np.vstack((line, line[0]))
+    return np.stack([np.interp(u % 1., t, closed[:, j]) for j in range(3)], axis=1)
+
+
+def line_distance(points, line):
+    a = line
+    d = np.roll(line, -1, axis=0) - a
+    delta = points[:, None] - a[None]
+    w = np.clip((delta*d[None]).sum(-1) / np.maximum((d*d).sum(-1), 1e-12), 0, 1)
+    return np.sqrt(((delta-w[..., None]*d[None])**2).sum(-1).min(1))
+
+
+def sample_surface(v, f, n, rng):
+    tri = v[f]
+    areas = np.linalg.norm(np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0]), axis=1)
+    if areas.sum() <= 0:
+        raise ValueError("empty surface")
+    ids = rng.choice(len(f), n, p=areas/areas.sum())
+    uv = rng.random((n, 2))
+    uv[uv.sum(1) > 1] = 1-uv[uv.sum(1) > 1]
+    bary = np.column_stack((1-uv.sum(1), uv)).astype(np.float32)
+    return f[ids], bary
+
+
+def source_selection(source, out, converter):
+    """仅允许明确订单分组且源冠通过质量检查的原始病例。"""
+    started = perf_counter()
+    counts = Counter()
+    rejected = Counter()
+    seen_groups, seen_meshes = set(), set()
+    records = []
+    rng = np.random.default_rng(SEED)
+    root = out / "cases"
+    root.mkdir()
+    with Reader(str(source)) as reader:
+        emit(event="source_inventory", source_count=len(reader), requested_train=200, requested_val=20)
+        for index in rng.permutation(len(reader)):
+            if perf_counter()-started > PREP_SECONDS:
+                break
+            if all(counts[(f, "train")] >= TRAIN_PER_FDI and counts[(f, "val")] >= VAL_PER_FDI for f in FDIS):
+                break
+            raw = reader[int(index)]
+            try:
+                fdi = get_target_fdi(raw, int(index))
+            except (ValueError, TypeError, KeyError):
+                rejected["missing_fdi"] += 1
+                continue
+            if fdi not in FDIS:
+                continue
+            order = raw.get("order_name")
+            if order is None or not str(order).strip():
+                rejected["unknown_order"] += 1
+                continue
+            group = hashlib.sha256(str(order).strip().encode("utf-8")).hexdigest()
+            # 先按订单划分，再按牙位限额选择，不使用验证冠生成模板。
+            split = "val" if int(group[:8], 16) % 5 == 0 else "train"
+            cap = VAL_PER_FDI if split == "val" else TRAIN_PER_FDI
+            if counts[(fdi, split)] >= cap or group in seen_groups:
+                continue
+            try:
+                design = raw["design_mesh"]
+                digest = hashlib.sha256()
+                for key, dtype in (("vertices", "<f4"), ("faces", "<i8")):
+                    x = np.ascontiguousarray(design[key], dtype=dtype)
+                    digest.update(np.asarray(x.shape, dtype="<i8").tobytes())
+                    digest.update(x.tobytes())
+                mesh_key = digest.hexdigest()
+                if mesh_key in seen_meshes:
+                    rejected["duplicate_mesh"] += 1
+                    continue
+                case = DentalCase(raw)
+                sample = case.get_condition(num_points=2048, crop_mode="full", tooth_dropout=0.,
+                                            rng=random.Random(SEED+int(index)), render_views=False,
+                                            image_encoder=None)
+                _validate_training_frame(str(sample["frame_source"]))
+                margin = np.asarray(sample["margin_line"], dtype=np.float32)
+                if margin.shape != (128, 3) or not np.isfinite(margin).all():
+                    raise ValueError("invalid margin")
+                arc_parameter(margin)
+                v, f = converter.get_verified_open_crown(sample["target_vertices"], sample["target_faces"], margin)
+                v, f = np.asarray(v, np.float32), np.asarray(f, np.int64)
+                converter.get_mesh_quality(v, f)
+                ring, _ = ring_indices(f)
+                if max(line_distance(v[ring], margin).max(), line_distance(margin, v[ring]).max()) > .25:
+                    raise ValueError("source margin error")
+                # 所有条件和目标共同平移到真实输入颈缘中心；不使用目标冠姿态/尺寸。
+                center = margin.mean(0)
+                margin = margin-center
+                v = v-center
+                scan = np.asarray(sample["jaw_points"], dtype=np.float32).copy()
+                if len(scan):
+                    scan[:, :3] -= center
+                    scan = scan[np.linalg.norm(scan[:, :3], axis=1) <= 20.]
+                if not np.isfinite(scan).all():
+                    raise ValueError("nonfinite scan")
+                ids, bary = sample_surface(v, f, 4096, np.random.default_rng(SEED+int(index)))
+                points = (v[ids]*bary[..., None]).sum(1)
+                path = root / f"{split}_{fdi}_{counts[(fdi, split)]:03d}.npz"
+                np.savez(path, vertices=v, faces=f, margin=margin, scan=scan, target_points=points,
+                         center=center, world_to_local=sample["world_to_local_transform"])
+                records.append({"path": str(path), "fdi": fdi, "split": split,
+                                "source_index": int(index), "group": group, "mesh_digest": mesh_key,
+                                "descriptor": np.r_[np.ptp(margin, axis=0), np.ptp(v, axis=0)].tolist(),
+                                "vertex_count": len(v), "scan_count": len(scan)})
+                counts[(fdi, split)] += 1
+                seen_groups.add(group)
+                seen_meshes.add(mesh_key)
+                save_json(out / "manifest.json", records)
+                if len(records) % 10 == 0:
+                    emit(event="selection_progress", train=sum(x["split"]=="train" for x in records),
+                         val=sum(x["split"]=="val" for x in records), seconds=round(perf_counter()-started, 1))
+            except (ValueError, RuntimeError, KeyError, TypeError, IndexError) as exc:
+                if isinstance(exc, torch.cuda.OutOfMemoryError):
+                    raise
+                rejected[type(exc).__name__] += 1
+    emit(event="selection_complete", counts={str(f): {s:counts[(f,s)] for s in ("train","val")} for f in FDIS},
+         rejected=dict(rejected), seconds=round(perf_counter()-started,1),
+         group_overlap=0, duplicate_mesh_overlap=0,
+         requested_train=200, actual_train=sum(x["split"]=="train" for x in records))
+    # 数据不足时允许短研究训练，但各牙位至少10训练/3独立监测例。
+    if any(counts[(f, "train")] < 10 or counts[(f, "val")] < 3 for f in FDIS):
+        raise ValueError("insufficient qualified distinct-order molars per FDI")
+    return records
+
+
+class Prior:
+    """真实训练冠的固定拓扑；按输入颈缘建立仿射及调和边界适配。"""
+    def __init__(self, v, f, margin):
+        self.v, self.f, self.margin = v, f, margin
+        self.ring, self.edges = ring_indices(f)
+        self.u = arc_parameter(v[self.ring])
+        self.interior = np.setdiff1d(np.arange(len(v)), self.ring)
+        a, b = self.edges.T
+        graph = coo_matrix((np.ones(2*len(a)), (np.r_[a,b], np.r_[b,a])), shape=(len(v),len(v))).tocsr()
+        lap = diags(np.asarray(graph.sum(1)).ravel())-graph
+        self.lu = splu(lap[self.interior][:, self.interior].tocsc())
+        self.rhs = -lap[self.interior][:, self.ring]
+
+    def adapt(self, line, scan):
+        ratio = np.ptp(line, axis=0)[:2] / np.maximum(np.ptp(self.margin, axis=0)[:2], .1)
+        # 高度只根据输入线尺度与模板推断，不读取真实冠高。
+        ratio = np.clip(ratio, .60, 1.60)
+        v = self.v * np.r_[ratio, np.sqrt(ratio.prod())]
+        ring = v[self.ring]
+        # 选择闭环方向与起始相位，不将不对应的顶点强行一一连接。
+        best, best_error = None, float("inf")
+        for sign in (1., -1.):
+            for phase in np.arange(128)/128.:
+                candidate = sample_line(line, sign*self.u+phase)
+                error = np.mean(np.sum((candidate-ring)**2, axis=1))
+                if error < best_error:
+                    best, best_error = candidate, error
+        delta = best-ring
+        v[self.interior] += self.lu.solve(self.rhs @ delta)
+        v[self.ring] = best
+        taper = np.clip(cKDTree(v[self.ring]).query(v)[0]/2., 0., 1.).astype(np.float32)
+        taper[self.ring] = 0.
+        if len(scan):
+            d, nearest = cKDTree(scan[:, :3]).query(v)
+            relative = scan[nearest, :3]-v
+            relative = np.clip(relative, -10., 10.)/10.
+            local = np.column_stack((relative, np.minimum(d,10.)/10., np.ones(len(v))))
+        else:
+            local = np.zeros((len(v), 5), dtype=np.float32)
+        if not np.isfinite(v).all():
+            raise ValueError("invalid prior deformation")
+        return v.astype(np.float32), taper, local.astype(np.float32)
+
+
+class Molar6Model(nn.Module):
+    """共享条件网络 + 独立FDI模板，边界位移为零。"""
+    def __init__(self):
+        super().__init__()
+        self.margin_encoder = nn.Sequential(nn.Linear(3,64),nn.SiLU(),nn.Linear(64,64))
+        self.scan_encoder = nn.Sequential(nn.Linear(6,64),nn.SiLU(),nn.Linear(64,64))
+        self.fdi = nn.Embedding(4,16)
+        self.head = nn.Sequential(nn.Linear(3+5+64+64+16+1,128),nn.SiLU(),
+                                  nn.Linear(128,128),nn.SiLU(),nn.Linear(128,64),nn.SiLU(),nn.Linear(64,3))
+        nn.init.zeros_(self.head[-1].weight)
+        nn.init.zeros_(self.head[-1].bias)
+
+    def forward(self, base, taper, local, margin, scan, fdi):
+        m = self.margin_encoder(margin/10.).amax(0)
+        if len(scan):
+            sc = self.scan_encoder(torch.cat((scan[:,:3]/10.,scan[:,3:]),dim=1)).amax(0)
+        else:
+            sc = m.new_zeros(64)
+        g = torch.cat((m,sc,self.fdi(fdi),m.new_tensor([float(len(scan)>0)])))
+        residual = torch.tanh(self.head(torch.cat((base/10.,local,g.expand(len(base),-1)),dim=1)))*1.5*taper[:,None]
+        return base+residual, residual
+
+
+def make_priors(records,out):
+    priors = {}
+    for fdi in FDIS:
+        pool = [r for r in records if r["split"]=="train" and r["fdi"]==fdi]
+        desc = np.asarray([r["descriptor"] for r in pool])
+        scale = np.maximum(desc.std(0),.1)
+        medoid = np.linalg.norm((desc[:,None]-desc[None,:])/scale,axis=2).mean(1)
+        # 优先同类中面数适中的真实冠，避免重复重网格。
+        order = np.argsort(medoid)
+        selected = next((pool[k] for k in order if pool[k]["vertex_count"]<=40000),pool[int(order[0])])
+        with np.load(selected["path"],allow_pickle=False) as z:
+            v,f,line = z["vertices"],z["faces"],z["margin"]
+        prior = Prior(v,f,line)
+        priors[fdi] = prior
+        np.savez(out/f"prior_{fdi}.npz",vertices=v,faces=f,margin=line)
+    return priors
+
+
+def tensor(a, dtype=torch.float32):
+    return torch.as_tensor(a,dtype=dtype,device="cuda")
+
+
+def prepare_inputs(records,priors,out):
+    root=out/"adapted"
+    root.mkdir()
+    started=perf_counter()
+    for i,row in enumerate(records):
+        with np.load(row["path"],allow_pickle=False) as z:
+            line,scan,points=z["margin"],z["scan"],z["target_points"]
+        base,taper,local=priors[row["fdi"]].adapt(line,scan)
+        path=root/f"{i:03d}.npz"
+        np.savez(path,base=base,taper=taper,local=local,margin=line,scan=scan,target_points=points)
+        row["adapted"]=str(path)
+        if i%20==0:
+            emit(event="prior_adaptation",completed=i+1,total=len(records),seconds=round(perf_counter()-started,1))
+    save_json(out/"manifest.json",records)
+
+
+def load_inputs(row):
+    with np.load(row["adapted"],allow_pickle=False) as z:
+        return {k:tensor(z[k]) for k in z.files}
+
+
+def predict(model,row,d):
+    return model(d["base"],d["taper"],d["local"],d["margin"],d["scan"],
+                 tensor(FDIS.index(row["fdi"]),torch.long))
+
+
+def sampled_prediction(vertices, prior, rng, n=2048):
+    ids,bary=sample_surface(prior.v,prior.f,n,rng)
+    return (vertices[tensor(ids,torch.long)]*tensor(bary)[...,None]).sum(1)
+
+
+def chamfer(a,b):
+    distances=torch.cdist(a[None],b[None])[0].square()
+    return .5*(distances.min(0).values.mean()+distances.min(1).values.mean())
+
+
+@torch.no_grad()
+def evaluate(model, rows, priors, out, label, strict=False):
+    model.eval()
+    scores=[]
+    for i,row in enumerate(rows):
+        d=load_inputs(row)
+        prior=priors[row["fdi"]]
+        vertices=d["base"] if label=="prior" else predict(model,row,d)[0]
+        p=sampled_prediction(vertices,prior,np.random.default_rng(SEED+i),4096)
+        cd=float(chamfer(p,d["target_points"]).sqrt())
+        item={"fdi":row["fdi"],"chamfer_rms_mm":cd}
+        if strict:
+            v=vertices.cpu().numpy()
+            line=d["margin"].cpu().numpy()
+            item["margin_max_mm"]=float(max(line_distance(sample_line(line,np.arange(512)/512.),v[prior.ring]).max(),
+                                                 line_distance(sample_line(v[prior.ring],np.arange(512)/512.),line).max()))
+            try:
+                CrownFDG.get_mesh_quality(v,prior.f)
+                item["topology_pass"]=True
+            except (ValueError,RuntimeError):
+                item["topology_pass"]=False
+            item["geometry_pass"]=bool(item["topology_pass"] and item["margin_max_mm"]<=.25)
+            stem=out/f"{label}_{row['fdi']}_{i:02d}"
+            SindreMesh([v,prior.f]).save(str(stem.with_suffix(".ply")))
+            with np.load(row["path"],allow_pickle=False) as z:
+                SindreMesh([z["vertices"],z["faces"]]).save(str(stem.with_name(stem.name+"_reference.ply")))
+                np.save(stem.with_name(stem.name+"_margin.npy"),line)
+                ref_v,ref_f=z["vertices"],z["faces"]
+            # 双向最近真实三角表面距离；采样指标而非连续曲面证明。
+            try:
+                pred_mesh=SindreMesh([v,prior.f])
+                ref_mesh=SindreMesh([ref_v,ref_f])
+                _,d1=ref_mesh.get_closest_point(p.cpu().numpy(),method="meshlib",return_distance=True)
+                _,d2=pred_mesh.get_closest_point(d["target_points"].cpu().numpy(),method="meshlib",return_distance=True)
+                item["surface_p95_mm"]=float(max(np.quantile(d1,.95),np.quantile(d2,.95)))
+                item["surface_sample_max_mm"]=float(max(np.max(d1),np.max(d2)))
+            except (ValueError,RuntimeError,TypeError,AttributeError):
+                item["surface_metric_unavailable"]=True
+        scores.append(item)
+    result={"event":"validation","label":label,"cases":len(scores),"mean_chamfer_rms_mm":float(np.mean([r["chamfer_rms_mm"] for r in scores])),
+            "by_fdi":{str(f):float(np.mean([r["chamfer_rms_mm"] for r in scores if r["fdi"]==f])) for f in FDIS}}
+    if strict:
+        result.update(topology_pass=sum(r["topology_pass"] for r in scores),
+                      geometry_pass=sum(r["geometry_pass"] for r in scores),
+                      mean_margin_max_mm=float(np.mean([r["margin_max_mm"] for r in scores])),
+                      max_margin_mm=max(r["margin_max_mm"] for r in scores),
+                      surface_p95_mm=float(np.mean([r["surface_p95_mm"] for r in scores])) if all("surface_p95_mm" in r for r in scores) else None)
+        save_json(out/f"{label}_validation.json",scores)
+    emit(**result)
+    return result["mean_chamfer_rms_mm"]
+
+
+def main():
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
+    torch.cuda.manual_seed_all(SEED)
+    source=Path("/mnt/c/Users/sindre/Downloads/网格生成_邻牙已分割_冠复原_5631.db")
+    out=Path(os.environ["TF_RESULTS"])/"molar6"
+    out.mkdir(parents=True,exist_ok=False)
+    if not source.exists():
+        raise FileNotFoundError("existing 5631-case source unavailable")
+    free,total=torch.cuda.mem_get_info()
+    budget=free-max(512*2**20,int(.05*total))
+    if budget<2**30:
+        raise RuntimeError("GPU free-memory gate")
+    torch.cuda.set_per_process_memory_fraction(budget/total)
+    emit(event="gpu",gpu=torch.cuda.get_device_name(0),budget_mib=round(budget/2**20,1))
+    converter=CrownFDG(FDGConfig(resolution=128))
+    records=source_selection(source,out,converter)
+    priors=make_priors(records,out)
+    prepare_inputs(records,priors,out)
+    train=[r for r in records if r["split"]=="train"]
+    val=[r for r in records if r["split"]=="val"]
+    model=Molar6Model().cuda()
+    baseline=evaluate(model,val,priors,out,"prior",strict=True)
+    optim=torch.optim.AdamW(model.parameters(),lr=3e-4,weight_decay=1e-4)
+    rng=np.random.default_rng(SEED)
+    started=perf_counter()
+    best=float("inf")
+    best_step=0
+    losses=[]
+    for step in range(1,STEPS+1):
+        if (step-1)%len(train)==0:
+            order=rng.permutation(len(train))
+        row=train[int(order[(step-1)%len(train)])]
+        d=load_inputs(row)
+        prior=priors[row["fdi"]]
+        model.train()
+        optim.zero_grad(set_to_none=True)
+        v,residual=predict(model,row,d)
+        p=sampled_prediction(v,prior,rng)
+        target=d["target_points"][tensor(rng.choice(len(d["target_points"]),2048,replace=False),torch.long)]
+        edges=tensor(prior.edges,torch.long)
+        surface=chamfer(p,target)
+        smooth=(residual[edges[:,0]]-residual[edges[:,1]]).square().mean()
+        loss=surface+.2*smooth+.02*residual.square().mean()
+        if not torch.isfinite(loss):
+            raise FloatingPointError("nonfinite training loss")
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+        optim.step()
+        losses.append(float(loss.detach()))
+        if step%100==0:
+            emit(event="training",step=step,loss=float(np.mean(losses)),seconds=round(perf_counter()-started,2),
+                 peak_allocated_mib=round(torch.cuda.max_memory_allocated()/2**20,1))
+            losses.clear()
+        timed_out=perf_counter()-started>=TRAIN_SECONDS
+        if step in (1,500) or step%1000==0 or timed_out or step==STEPS:
+            score=evaluate(model,val,priors,out,f"step_{step}")
+            checkpoint={"model":model.state_dict(),"step":step,"fdi":FDIS,"method":"template_deformation_v1",
+                        "val_chamfer_rms_mm":score}
+            torch.save(checkpoint,out/"last.pt")
+            if score<best:
+                best,best_step=score,step
+                torch.save(checkpoint,out/"best.pt")
+        if timed_out:
+            break
+    model.load_state_dict(torch.load(out/"best.pt",map_location="cuda",weights_only=True)["model"],strict=True)
+    evaluate(model,val,priors,out,"best",strict=True)
+    emit(event="complete",train_cases=len(train),val_cases=len(val),steps=step,best_step=best_step,
+         prior_chamfer_rms_mm=baseline,best_chamfer_rms_mm=best,seconds=round(perf_counter()-started,2),
+         research_only=True,output=str(out))
+
+
+if __name__=="__main__":
+    main()
