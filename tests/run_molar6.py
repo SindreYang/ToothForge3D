@@ -381,6 +381,50 @@ def evaluate(model, rows, priors, out, label, strict=False):
     return result["mean_chamfer_rms_mm"]
 
 
+@torch.no_grad()
+def infer(case_input, model_dir, *, device="cuda"):
+    """输入明确的FDI、颈缘线与同颌扫描；无设计冠，返回世界坐标开放冠。
+
+    必须通过严格单环/自交及双向颈缘检查；失败时拒绝输出。
+    首轮仅研究接口，未完成临床或咬合/内冠装配验收。
+    """
+    from src.views import transform_points
+
+    root=Path(model_dir)
+    case=DentalCase(case_input,inference=True)
+    if case.target_fdi not in FDIS:
+        raise ValueError("only FDI 16/26/36/46 supported")
+    sample=case.get_condition(num_points=2048,crop_mode="full",tooth_dropout=0.,
+                              rng=random.Random(SEED),render_views=False,image_encoder=None)
+    _validate_training_frame(str(sample["frame_source"]))
+    line=np.asarray(sample["margin_line"],np.float32)
+    if line.shape!=(128,3) or not np.isfinite(line).all():
+        raise ValueError("valid input margin required")
+    center=line.mean(0)
+    line=line-center
+    scan=np.asarray(sample["jaw_points"],np.float32).copy()
+    if len(scan):
+        scan[:,:3]-=center
+        scan=scan[np.linalg.norm(scan[:,:3],axis=1)<=20.]
+    with np.load(root/f"prior_{case.target_fdi}.npz",allow_pickle=False) as z:
+        prior=Prior(z["vertices"],z["faces"],z["margin"])
+    base,taper,local=prior.adapt(line,scan)
+    model=Molar6Model().to(device)
+    model.load_state_dict(torch.load(root/"best.pt",map_location=device,weights_only=True)["model"],strict=True)
+    model.eval()
+    values=[torch.as_tensor(x,device=device,dtype=torch.float32) for x in (base,taper,local,line,scan)]
+    pred,_=model(*values,torch.tensor(FDIS.index(case.target_fdi),device=device))
+    v=pred.cpu().numpy()
+    CrownFDG.get_mesh_quality(v,prior.f)
+    error=max(line_distance(sample_line(line,np.arange(512)/512.),v[prior.ring]).max(),
+              line_distance(sample_line(v[prior.ring],np.arange(512)/512.),line).max())
+    if error>.25:
+        raise ValueError("margin maximum distance exceeds research gate")
+    world=transform_points(v+center,np.linalg.inv(sample["world_to_local_transform"]))
+    return {"vertices":world,"faces":prior.f,"fdi":case.target_fdi,"margin_max_mm":float(error),
+            "research_only":True}
+
+
 def main():
     random.seed(SEED)
     np.random.seed(SEED)
