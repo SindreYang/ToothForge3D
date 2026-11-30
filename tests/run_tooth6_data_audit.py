@@ -243,6 +243,11 @@ def main() -> dict:
             json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False),
             encoding="utf-8",
         )
+        # Keep every historical manifest; only the small pointer is refreshed.
+        pointer = manifest_dir.parent / "current_manifest_path.txt"
+        temporary_pointer = pointer.with_suffix(".tmp")
+        temporary_pointer.write_text(str(manifest_path) + "\\n", encoding="utf-8")
+        temporary_pointer.replace(pointer)
         report = {
             "stage": "tooth6_data_audit",
             "status": "ready" if ready else "insufficient_or_invalid_data",
