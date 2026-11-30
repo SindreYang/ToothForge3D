@@ -119,6 +119,11 @@ jobs:
           if git log -1 --format=%B | grep -Fxq '[template-validation]'; then
             template_validation=true
           fi
+          fdg_diagnosis=false
+          if git log -1 --format=%B | grep -Fxq '[fdg-diagnosis]'; then
+            fdg_diagnosis=true
+          fi
+          echo "fdg_diagnosis=$fdg_diagnosis" >> "$GITHUB_OUTPUT"
           echo "template_validation=$template_validation" >> "$GITHUB_OUTPUT"
           echo "prior_selection=$prior_selection" >> "$GITHUB_OUTPUT"
           echo "single_case_only=$single_case_only" >> "$GITHUB_OUTPUT"
@@ -611,7 +616,7 @@ jobs:
                                 "peak_reserved_mib":report["peak_reserved_mib"]}),flush=True)
           PY
       - name: Single-case fitting preflight
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -619,7 +624,7 @@ jobs:
           "$TF_PYTHON" -m py_compile tests/run_single_case_fit.py
           "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
       - name: Single-case fitting and threshold comparison
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -958,4 +963,160 @@ jobs:
           print(json.dumps({"event":"template_summary",**{k:report[k] for k in ("file_count","mapping_pass","missing_fdi","duplicate_fdi","source_pass","fdg_geometry_pass","decoded_topology_pass","provisional_frames","peak_allocated_mib","peak_reserved_mib")},"output":str(out)},ensure_ascii=False),flush=True)
           if not files:
               raise ValueError("no mesh files in template directory")
+          PY
+
+      - name: Diagnose FDG topology and resolution (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.fdg_diagnosis == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -u - <<'PY'
+          import json, os
+          from pathlib import Path
+          from time import perf_counter
+          import numpy as np
+          import torch
+          from scipy.spatial import cKDTree
+          from scipy.sparse import coo_matrix
+          from scipy.sparse.csgraph import connected_components
+          from sindre.utils3d.sindremesh import SindreMesh
+          from src.utils import CrownFDG, FDGConfig
+          
+          base=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs/46363372154-1/template_validation"
+          out=Path(os.environ["TF_RESULTS"])/"fdg_diagnosis"
+          out.mkdir(parents=True,exist_ok=False)
+          prior=json.loads((base/"report.json").read_text())
+          report={"source_run":46363372154,"results":[],"source_failures":[{"fdi":i["fdi"],"error":i.get("source_error")} for i in prior["results"] if not i["source_topology_pass"]],"complete":False}
+          def save():
+              (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+          print(json.dumps({"event":"source_failures","rows":report["source_failures"]},ensure_ascii=False),flush=True)
+          free,total=torch.cuda.mem_get_info()
+          budget=free-max(512*2**20,int(.05*total))
+          if budget<512*2**20: raise RuntimeError("insufficient free GPU memory")
+          torch.cuda.set_per_process_memory_fraction(budget/total)
+          report["gpu"]={"free_mib":free/2**20,"total_mib":total/2**20,"budget_mib":budget/2**20}
+          
+          def topology(v,f,line):
+              e=np.concatenate((f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]))
+              u,inv,n=np.unique(np.sort(e,axis=1),axis=0,return_inverse=True,return_counts=True)
+              bal=np.bincount(inv,weights=np.where(e[:,0]<e[:,1],1.,-1.))
+              b=u[n==1]
+              ids,degree=np.unique(b.ravel(),return_counts=True)
+              graph=coo_matrix((np.ones(len(b)),(b[:,0],b[:,1])),shape=(len(v),len(v))).tocsr()
+              _,lab=connected_components(graph,directed=False)
+              # Distance to a densely sampled *true* margin; sample spacing <= .01 mm.
+              a=line; d=np.roll(line,-1,axis=0)-a
+              dense=np.concatenate([p+np.arange(max(1,int(np.ceil(np.linalg.norm(q)/.01))))[:,None]/max(1,int(np.ceil(np.linalg.norm(q)/.01)))*q for p,q in zip(a,d)])
+              tree=cKDTree(dense)
+              dist=tree.query(np.concatenate((v[b[:,0]],v[b[:,1]],v[b].mean(1))))[0].reshape(3,-1).max(0) if len(b) else np.empty(0)
+              tri=v[f]
+              return {"nonmanifold_edges":int((n>2).sum()),"inconsistent_winding_edges":int(((n==2)&(bal!=0)).sum()),
+                      "boundary_edges":len(b),"boundary_components":len(np.unique(lab[ids])),
+                      "branch_boundary_vertices":int((degree!=2).sum()),"off_margin_edges_0_3mm":int((dist>.3).sum()),
+                      "off_margin_length_mm":float(np.linalg.norm(v[b[:,0]]-v[b[:,1]],axis=1)[dist>.3].sum()),
+                      "duplicate_faces":len(f)-len(np.unique(np.sort(f,axis=1),axis=0)),
+                      "degenerate_faces":int((np.linalg.norm(np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]),axis=1)<=1e-10).sum())}
+          
+          def metrics(conv,refv,reff,line,v,f):
+              row=topology(v,f,line)
+              try:
+                  row["quality"]=conv.get_mesh_quality(v,f)
+                  row["strict_topology"]=True
+              except (ValueError,RuntimeError) as exc:
+                  row.update(strict_topology=False,quality_error=str(exc))
+              try:
+                  row.update(conv.get_roundtrip_geometry(refv,reff,line,torch.as_tensor(v,device="cuda").float(),torch.as_tensor(f,device="cuda").long()))
+              except (ValueError,RuntimeError) as exc:
+                  if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                  row["distance_error"]=str(exc)
+              return row
+          
+          def emit(row):
+              report["results"].append(row)
+              save()
+              print(json.dumps(row,ensure_ascii=False,allow_nan=False),flush=True)
+          
+          def preserve(v,f,rv,rf):
+              # Compare repair to the raw decoded surface, not just to GT; no large smoothing accepted.
+              vals=[]
+              for tv,tf,sv,sf in ((v,f,rv,rf),(rv,rf,v,f)):
+                  target=SindreMesh([tv,tf])
+                  a=np.linspace(0,len(sv)-1,min(2048,len(sv)),dtype=int)
+                  b=np.linspace(0,len(sf)-1,min(2048,len(sf)),dtype=int)
+                  _,dist=target.get_closest_point(np.concatenate((sv[a],sv[sf[b]].mean(1))),method="meshlib",return_distance=True)
+                  vals.append(float(np.max(dist)))
+              return max(vals)
+          
+          def repair_candidates(v,f):
+              import trimesh
+              # Normal orientation only: vertices unchanged.
+              tm=trimesh.Trimesh(vertices=v.copy(),faces=f.copy(),process=False)
+              trimesh.repair.fix_normals(tm,multibody=True)
+              yield "winding_only",np.asarray(tm.vertices),np.asarray(tm.faces)
+              # CuMesh separates nonmanifold edges; does not fill the real cervical opening.
+              from cumesh import CuMesh
+              cm=CuMesh()
+              cm.init(torch.as_tensor(v,device="cuda").float().contiguous(),torch.as_tensor(f,device="cuda").int().contiguous())
+              cm.repair_non_manifold_edges()
+              cv,cf=cm.read()
+              cv,cf=cv.cpu().numpy(),cf.cpu().numpy()
+              tm=trimesh.Trimesh(vertices=cv,faces=cf,process=False)
+              trimesh.repair.fix_normals(tm,multibody=True)
+              yield "cumesh_split_winding",np.asarray(tm.vertices),np.asarray(tm.faces)
+              for method in ("basic","auto"):
+                  try:
+                      m=SindreMesh([v.copy(),f.copy()]).fix_mesh(method=method)
+                      yield "sindre_"+method,np.asarray(m.vertices),np.asarray(m.faces)
+                  except (ValueError,RuntimeError,ImportError) as exc:
+                      yield "sindre_"+method,None,str(exc)
+          
+          selected={16,36,42,46}
+          for item in prior["results"]:
+              fdi=item["fdi"]
+              if not item["fdg_geometry_pass"]: continue
+              stem=f"fdi_{fdi}"
+              m=SindreMesh(str(base/(stem+"_reference.ply")))
+              refv,reff=np.asarray(m.vertices),np.asarray(m.faces)
+              with np.load(base/(stem+"_fdg.npz"),allow_pickle=False) as z: cached={k:z[k] for k in z.files}
+              line=cached["margin_line_mm"]
+              for res in ((128,256,512) if fdi in selected else (128,)):
+                  t=perf_counter()
+                  row={"event":"raw_decode","fdi":fdi,"resolution":res}
+                  conv=CrownFDG(FDGConfig(resolution=res))
+                  try:
+                      # Same source frame, same input mesh; change only resolution.
+                      fdg=cached if res==128 else conv.get_fdg(refv,reff,line,cut_closed=False)
+                      with torch.no_grad(): dv,df=conv.get_mesh(fdg)
+                      v,f=dv.cpu().numpy(),df.cpu().numpy()
+                      row.update(metrics(conv,refv,reff,line,v,f),cells=len(fdg["coords"]),faces=len(f),
+                                 voxel_mm=float(fdg["scale_mm"])/res,seconds=round(perf_counter()-t,3))
+                      SindreMesh([v,f]).save(str(out/f"{stem}_{res}_raw.ply"))
+                      emit(row)
+                      if res==128 and fdi in selected:
+                          try:
+                              for name,rv,rf in repair_candidates(v,f):
+                                  rr={"event":"repair","fdi":fdi,"resolution":res,"method":name}
+                                  try:
+                                      if rv is None: raise ValueError(rf)
+                                      rr.update(metrics(conv,refv,reff,line,rv,rf))
+                                      rr["repair_to_raw_sample_max_mm"]=preserve(v,f,rv,rf)
+                                      rr["accepted"]=bool(rr["strict_topology"] and rr.get("off_margin_edges_0_3mm")==0 and rr["repair_to_raw_sample_max_mm"]<=.05 and rr.get("surface_p95_mm",1)<=.15 and rr.get("margin_to_surface_max_mm",1)<=.25)
+                                      SindreMesh([rv,rf]).save(str(out/f"{stem}_{res}_{name}.ply"))
+                                  except Exception as exc:
+                                      if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                                      rr["error"]=str(exc)
+                                  emit(rr)
+                          except Exception as exc:
+                              if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                              emit({"event":"repair_error","fdi":fdi,"error":str(exc)})
+                  except Exception as exc:
+                      if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                      row["error"]=str(exc)
+                      emit(row)
+                  torch.cuda.empty_cache()
+          report["complete"]=True
+          report["peak_allocated_mib"]=torch.cuda.max_memory_allocated()/2**20
+          report["peak_reserved_mib"]=torch.cuda.max_memory_reserved()/2**20
+          save()
+          print(json.dumps({"event":"diagnosis_summary","raw_cases":sum(i["event"]=="raw_decode" for i in report["results"]),"raw_topology_pass":sum(i["event"]=="raw_decode" and i.get("strict_topology",False) for i in report["results"]),"accepted_repairs":sum(i.get("accepted",False) for i in report["results"]),"output":str(out),"peak_allocated_mib":report["peak_allocated_mib"]},ensure_ascii=False),flush=True)
           PY
