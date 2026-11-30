@@ -8,6 +8,9 @@ import hashlib
 import json
 import os
 import random
+import re
+import shutil
+import traceback
 from collections import Counter
 from pathlib import Path
 from time import perf_counter
@@ -34,6 +37,7 @@ VAL_PER_FDI = 5
 PREP_SECONDS = 3600
 TRAIN_SECONDS = 5400
 STEPS = 6000
+REUSE_RUN = "46387404988-1"
 
 
 def emit(**value):
@@ -87,17 +91,20 @@ def sample_line(line, u):
 def line_distance(points, line):
     a = line
     d = np.roll(line, -1, axis=0) - a
-    delta = points[:, None] - a[None]
-    w = np.clip((delta*d[None]).sum(-1) / np.maximum((d*d).sum(-1), 1e-12), 0, 1)
-    return np.sqrt(((delta-w[..., None]*d[None])**2).sum(-1).min(1))
+    result=[]
+    for start in range(0,len(points),256):
+        delta = points[start:start+256,None] - a[None]
+        w = np.clip((delta*d[None]).sum(-1) / np.maximum((d*d).sum(-1), 1e-12), 0, 1)
+        result.append(np.sqrt(((delta-w[..., None]*d[None])**2).sum(-1).min(1)))
+    return np.concatenate(result)
 
 
 def sample_surface(v, f, n, rng):
     tri = v[f]
-    areas = np.linalg.norm(np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0]), axis=1)
-    if areas.sum() <= 0:
+    areas = np.linalg.norm(np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0]), axis=1).astype(np.float64)
+    if not np.isfinite(areas).all() or areas.sum() <= 0:
         raise ValueError("empty surface")
-    ids = rng.choice(len(f), n, p=areas/areas.sum())
+    ids = rng.choice(len(f), n, p=areas/areas.sum(dtype=np.float64))
     uv = rng.random((n, 2))
     uv[uv.sum(1) > 1] = 1-uv[uv.sum(1) > 1]
     bary = np.column_stack((1-uv.sum(1), uv)).astype(np.float32)
@@ -430,6 +437,61 @@ def infer(case_input, model_dir, *, device="cuda"):
             "research_only":True}
 
 
+def reuse_prepared(out,converter):
+    """复用首轮完整220例缓存；核验分组、路径和输入监督一致性，不重筛数据。"""
+    previous=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"/REUSE_RUN
+    # 只输出异常类型与研究脚本函数/行号，不公开本地原始日志或病例内容。
+    old_log=previous/"molar6.log"
+    if old_log.is_file():
+        old=old_log.read_text(encoding="utf-8",errors="replace").splitlines()
+        frames=[]
+        for line in old:
+            match=re.search(r'File "[^"]*run_molar6\.py", line (\d+), in ([\w<>]+)',line)
+            if match:
+                frames.append({"line":int(match[1]),"function":match[2]})
+        errors=[m[1] for line in old if (m:=re.match(r"^(?:[\w.]+\.)?([A-Za-z_][\w]*(?:Error|Exception|Interrupt)):",line))]
+        # 仅公开已知固定异常短语，不发布未知消息或路径。
+        known=[name for name,phrase in (("probability_normalization","probabilities do not sum to 1"),
+              ("degenerate_line","degenerate line"),("cuda_oom","CUDA out of memory"),
+              ("numpy_json_type","is not JSON serializable")) if any(phrase in line for line in old)]
+        emit(event="previous_failure_diagnostic",frames=frames[-8:],exception_type=errors[-1] if errors else None,known_signatures=known)
+    root=previous/"molar6"
+    records=json.loads((root/"manifest.json").read_text(encoding="utf-8"))
+    counts=Counter((r["fdi"],r["split"]) for r in records)
+    if len(records)!=220 or len({r["group"] for r in records})!=220 or len({r["mesh_digest"] for r in records})!=220:
+        raise ValueError("cached group/mesh count mismatch")
+    if any(counts[(f,"train")]!=50 or counts[(f,"val")]!=5 for f in FDIS):
+        raise ValueError("cached FDI counts mismatch")
+    priors={}
+    for fdi in FDIS:
+        path=root/f"prior_{fdi}.npz"
+        with np.load(path,allow_pickle=False) as z:
+            v,f,line=z["vertices"],z["faces"],z["margin"]
+        converter.get_mesh_quality(v,f)
+        priors[fdi]=Prior(v,f,line)
+        shutil.copy2(path,out/path.name)
+    for row in records:
+        path,adapted=Path(row["path"]),Path(row["adapted"])
+        if not path.resolve().is_relative_to((root/"cases").resolve()) or not adapted.resolve().is_relative_to((root/"adapted").resolve()):
+            raise ValueError("unexpected cached path")
+        prior=priors[row["fdi"]]
+        with np.load(path,allow_pickle=False) as z,np.load(adapted,allow_pickle=False) as a:
+            for k in ("margin","scan","target_points"):
+                if not np.array_equal(z[k],a[k]):
+                    raise ValueError("cached condition mismatch")
+            for k in a.files:
+                if not np.isfinite(a[k]).all():
+                    raise ValueError("nonfinite cached condition")
+            if a["base"].shape!=prior.v.shape or a["taper"].shape!=(len(prior.v),) or a["local"].shape!=(len(prior.v),5):
+                raise ValueError("cached template shape mismatch")
+            if np.any(a["taper"][prior.ring]!=0):
+                raise ValueError("cached boundary not fixed")
+    save_json(out/"manifest.json",records)
+    emit(event="cached_data_verified",train=200,val=20,group_overlap=0,duplicate_mesh_overlap=0,
+         priors=4,adapted=220,source_run=REUSE_RUN)
+    return records,priors
+
+
 def main():
     random.seed(SEED)
     np.random.seed(SEED)
@@ -447,13 +509,13 @@ def main():
     torch.cuda.set_per_process_memory_fraction(budget/total)
     emit(event="gpu",gpu=torch.cuda.get_device_name(0),budget_mib=round(budget/2**20,1))
     converter=CrownFDG(FDGConfig(resolution=128))
-    records=source_selection(source,out,converter)
-    priors=make_priors(records,out)
-    prepare_inputs(records,priors,out)
+    records,priors=reuse_prepared(out,converter)
     train=[r for r in records if r["split"]=="train"]
     val=[r for r in records if r["split"]=="val"]
     model=Molar6Model().cuda()
+    emit(event="baseline_started",cases=len(val))
     baseline=evaluate(model,val,priors,out,"prior",strict=True)
+    emit(event="training_started",steps=STEPS,seconds_limit=TRAIN_SECONDS)
     optim=torch.optim.AdamW(model.parameters(),lr=3e-4,weight_decay=1e-4)
     rng=np.random.default_rng(SEED)
     started=perf_counter()
@@ -521,4 +583,11 @@ def main():
 
 
 if __name__=="__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        # 可供远程定位的最小错误信息；完整 traceback 仅在主机。
+        frames=[{"file":Path(x.filename).name,"line":x.lineno,"function":x.name}
+                for x in traceback.extract_tb(exc.__traceback__) if Path(x.filename).name=="run_molar6.py"]
+        emit(event="failed",exception_type=type(exc).__name__,frames=frames)
+        raise
