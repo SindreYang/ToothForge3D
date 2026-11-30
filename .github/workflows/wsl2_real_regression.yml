@@ -16,7 +16,7 @@ concurrency:
 jobs:
   real-regression:
     # Only this trusted internal branch (never fork PRs).
-    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/scan-only-fdg-pipeline') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'feat/scan-only-fdg-pipeline' || github.head_ref == 'feat/tooth6-specialist')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 1440
     env:
@@ -100,6 +100,19 @@ jobs:
             reconstruct_only=true
           fi
           echo "reconstruct_only=$reconstruct_only" >> "$GITHUB_OUTPUT"
+          tooth6_audit=false
+          if git log -1 --format=%B | grep -Fxq '[tooth6-audit]'; then
+            model_only=true
+            tooth6_audit=true
+            persist_only=false
+            diagnostic_only=false
+            loss_only=false
+            train_only=false
+            infer_only=false
+            formal_only=false
+            reconstruct_only=false
+          fi
+          echo "tooth6_audit=$tooth6_audit" >> "$GITHUB_OUTPUT"
           echo "formal_only=$formal_only" >> "$GITHUB_OUTPUT"
           echo "infer_only=$infer_only" >> "$GITHUB_OUTPUT"
           echo "model_only=$model_only" >> "$GITHUB_OUTPUT"
@@ -157,6 +170,19 @@ jobs:
             echo "SINDRE_SNAPSHOT=$snapshot"
             echo "PYTHONPATH=$PYTHONPATH"
           } >> "$GITHUB_ENV"
+      - name: Audit first-molar training records on local WSL2
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.tooth6_audit == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -m tests.run_tooth6_data_audit >"$TF_RESULTS/tooth6_audit.log" 2>&1
+          cat "$TF_RESULTS/tooth6_audit_aggregate.json"
+          {
+            echo '### First-molar data audit (aggregate only; source data remains local)'
+            echo '```json'
+            cat "$TF_RESULTS/tooth6_audit_aggregate.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Build and persist project CUDA wheels (serial compilation)
         id: native
         if: steps.setup.outputs.persist_only != 'true' && steps.setup.outputs.diagnostic_only != 'true' && steps.setup.outputs.model_only != 'true'
