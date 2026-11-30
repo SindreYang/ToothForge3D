@@ -53,3 +53,6 @@
 ## 本次数据审计
 
 数据审计通过工作流在主机本地读取 `outputs/regression/runs/46137612998-1/fdg_v3_full.db`。审计报告只输出计数与指标；病例数据和 manifest 留在主机 `outputs/training/tooth6`，不作为 GitHub artifact 上传。
+
+
+数据审计由专用工作流阶段执行；不运行通用模型回归或 CUDA wheel 构建。
