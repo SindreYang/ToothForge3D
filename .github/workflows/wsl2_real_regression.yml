@@ -10,7 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: toothforge-wsl2-real-regression
+  # 非实际执行分支不应占据真实GPU训练等待队列。
+  group: ${{ github.head_ref == 'feat/molar6-specialist' && 'toothforge-staged-skip-molar6' || 'toothforge-wsl2-real-regression' }}
   cancel-in-progress: false
 
 jobs:
