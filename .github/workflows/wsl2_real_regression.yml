@@ -175,12 +175,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$TF_PYTHON" -m tests.run_tooth6_data_audit >"$TF_RESULTS/tooth6_audit.log" 2>&1
-          cat "$TF_RESULTS/tooth6_audit_aggregate.json"
+          "$TF_PYTHON" -m tests.run_tooth6_raw_audit >"$TF_RESULTS/tooth6_raw_audit.log" 2>&1
+          cat "$TF_RESULTS/tooth6_raw_audit_aggregate.json"
           {
-            echo '### First-molar data audit (aggregate only; source data remains local)'
+            echo '### First-molar raw source audit (aggregate only; source data remains local)'
             echo '```json'
-            cat "$TF_RESULTS/tooth6_audit_aggregate.json"
+            cat "$TF_RESULTS/tooth6_raw_audit_aggregate.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Build and persist project CUDA wheels (serial compilation)
