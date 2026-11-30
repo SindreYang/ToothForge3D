@@ -633,10 +633,10 @@ jobs:
           bash .github/scripts/prepare_ptv3_wheels.sh
           "$TF_PYTHON" -m py_compile tests/run_single_case_fit.py
           if [[ "${GITHUB_HEAD_REF:-}" == "feat/wide-fdg-500-epochs" ]]; then
-            "$TF_PYTHON" -m py_compile tests/run_wide_fdg_500.py
+            "$TF_PYTHON" -m py_compile tests/run_wide_fdg_500.py tests/molar6_fdg_data.py
           fi
           "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
-      - name: Single-case fitting and threshold comparison
+      - name: FDG fitting and threshold comparison
         if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true' && steps.setup.outputs.mesh_repair != 'true'
         shell: bash
         run: |
