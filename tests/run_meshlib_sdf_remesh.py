@@ -116,8 +116,25 @@ def _topology(mesh: SindreMesh) -> dict:
     }
 
 
+def _densify_closed_line(points: np.ndarray, max_step: float) -> np.ndarray:
+    """按最大线段长度重采样闭合折线。"""
+    points = np.asarray(points, dtype=np.float64)
+    if np.linalg.norm(points[0] - points[-1]) > 1e-10:
+        points = np.vstack((points, points[0]))
+    segments = np.diff(points, axis=0)
+    lengths = np.linalg.norm(segments, axis=1)
+    counts = np.maximum(1, np.ceil(lengths / max_step).astype(np.int64))
+    samples = [
+        points[i] + np.arange(int(count), dtype=np.float64)[:, None] / count * segments[i]
+        for i, count in enumerate(counts)
+    ]
+    dense = np.vstack(samples)
+    return np.vstack((dense, dense[0]))
+
+
 def _geometry(mesh: SindreMesh, reference: SindreMesh, margin: np.ndarray) -> dict:
     """计算相对参考冠的双向表面距离及颈缘误差。"""
+    margin = _densify_closed_line(margin, 0.025)
     reference_samples = _sample_surface(reference)
     output_samples = _sample_surface(mesh)
     ref_to_output = mesh.get_distance(reference_samples)
@@ -200,14 +217,35 @@ def _render(mesh: SindreMesh, margin: np.ndarray, output: Path, label: str) -> l
 def main() -> None:
     """执行原始解码、现有修复和两档 MeshLib SDF 的本地对照。"""
     project = Path(os.environ["TF_PROJECT"])
-    base = project / "outputs/regression/runs/46363372154-1/template_validation"
-    raw_dir = project / "outputs/regression/runs/46364603977-1/fdg_diagnosis"
+    regression_root = project / "outputs/regression"
+    base = regression_root / "runs/46363372154-1/template_validation"
+    raw_dir = regression_root / "runs/46364603977-1/fdg_diagnosis"
     output = Path(os.environ["TF_RESULTS"]) / "meshlib_sdf"
     output.mkdir(parents=True, exist_ok=False)
 
     raw_path = raw_dir / "fdi_36_128_raw.ply"
     reference_path = base / "fdi_36_reference.ply"
     margin_path = base / "fdi_36_fdg.npz"
+    if not reference_path.is_file() or not margin_path.is_file():
+        candidates = sorted(
+            regression_root.glob("runs/*/template_validation/fdi_36_reference.ply"),
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+        for candidate in candidates:
+            companion = candidate.parent / "fdi_36_fdg.npz"
+            if companion.is_file():
+                reference_path = candidate
+                margin_path = companion
+                break
+    if not raw_path.is_file():
+        candidates = sorted(
+            regression_root.glob("runs/*/fdg_diagnosis/fdi_36_128_raw.ply"),
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            raw_path = candidates[0]
     for path in (raw_path, reference_path, margin_path):
         if not path.is_file():
             raise FileNotFoundError(f"本机历史回归数据不存在：{path}")
