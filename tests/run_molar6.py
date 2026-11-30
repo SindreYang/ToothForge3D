@@ -10,6 +10,7 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import traceback
 from collections import Counter
 from pathlib import Path
@@ -76,6 +77,7 @@ def ring_indices(faces):
 
 
 def arc_parameter(line):
+    line=np.asarray(line,dtype=np.float64)
     lengths = np.linalg.norm(np.roll(line, -1, axis=0)-line, axis=1)
     if (lengths < 1e-8).any():
         raise ValueError("degenerate line")
@@ -221,7 +223,9 @@ class Prior:
     def __init__(self, v, f, margin):
         self.v, self.f, self.margin = v, f, margin
         self.ring, self.edges = ring_indices(f)
-        self.u = arc_parameter(v[self.ring])
+        raw_u = arc_parameter(v[self.ring])
+        # FP64 弧长并给极短边保留最小参数间隔，避免映射至FP32后重合。
+        self.u = .98*raw_u+.02*np.arange(len(raw_u),dtype=np.float64)/len(raw_u)
         self.interior = np.setdiff1d(np.arange(len(v)), self.ring)
         a, b = self.edges.T
         graph = coo_matrix((np.ones(2*len(a)), (np.r_[a,b], np.r_[b,a])), shape=(len(v),len(v))).tocsr()
@@ -246,6 +250,8 @@ class Prior:
         delta = best-ring
         v[self.interior] += self.lu.solve(self.rhs @ delta)
         v[self.ring] = best
+        # 验证最终实际保存的FP32颈缘；不能靠评估时删除重复顶点掩盖问题。
+        arc_parameter(v[self.ring].astype(np.float32))
         taper = np.clip(cKDTree(v[self.ring]).query(v)[0]/2., 0., 1.).astype(np.float32)
         taper[self.ring] = 0.
         if len(scan):
@@ -273,14 +279,23 @@ class Molar6Model(nn.Module):
         nn.init.zeros_(self.head[-1].bias)
 
     def forward(self, base, taper, local, margin, scan, fdi):
-        m = self.margin_encoder(margin/10.).amax(0)
-        if len(scan):
-            sc = self.scan_encoder(torch.cat((scan[:,:3]/10.,scan[:,3:]),dim=1)).amax(0)
+        v,r=self.forward_batch(base[None],taper[None],local[None],margin[None],
+                               scan[None],torch.ones((1,len(scan)),device=scan.device,dtype=torch.bool),fdi.reshape(1))
+        return v[0],r[0]
+
+    def forward_batch(self,base,taper,local,margin,scan,mask,fdi):
+        """同FDI共享模板拓扑，批量并行；空点云与padding均不参与池化。"""
+        m=self.margin_encoder(margin/10.).amax(1)
+        present=mask.any(1)
+        if scan.shape[1]:
+            features=self.scan_encoder(torch.cat((scan[...,:3]/10.,scan[...,3:]),dim=-1))
+            sc=features.masked_fill(~mask[...,None],-torch.inf).amax(1)
+            sc=torch.where(present[:,None],sc,torch.zeros_like(sc))
         else:
-            sc = m.new_zeros(64)
-        g = torch.cat((m,sc,self.fdi(fdi),m.new_tensor([float(len(scan)>0)])))
-        residual = torch.tanh(self.head(torch.cat((base/10.,local,g.expand(len(base),-1)),dim=1)))*1.5*taper[:,None]
-        return base+residual, residual
+            sc=m.new_zeros((len(m),64))
+        g=torch.cat((m,sc,self.fdi(fdi),present[:,None].to(m.dtype)),dim=-1)
+        residual=torch.tanh(self.head(torch.cat((base/10.,local,g[:,None].expand(-1,base.shape[1],-1)),dim=-1)))*1.5*taper[...,None]
+        return base+residual,residual
 
 
 def make_priors(records,out):
@@ -486,10 +501,125 @@ def reuse_prepared(out,converter):
                 raise ValueError("cached template shape mismatch")
             if np.any(a["taper"][prior.ring]!=0):
                 raise ValueError("cached boundary not fixed")
-    save_json(out/"manifest.json",records)
     emit(event="cached_data_verified",train=200,val=20,group_overlap=0,duplicate_mesh_overlap=0,
          priors=4,adapted=220,source_run=REUSE_RUN)
+    # 保留原始病例和模板，按修正的弧长映射重算轻量适配缓存。
+    prepare_inputs(records,priors,out)
+    minimum=float("inf")
+    for row in records:
+        with np.load(row["adapted"],allow_pickle=False) as a:
+            ring=a["base"][priors[row["fdi"]].ring].astype(np.float64)
+            lengths=np.linalg.norm(np.roll(ring,-1,axis=0)-ring,axis=1)
+            minimum=min(minimum,float(lengths.min()))
+            if lengths.min()<1e-8:
+                raise ValueError("adapted boundary has zero-length edge")
+    emit(event="boundary_resampling_verified",cases=len(records),minimum_edge_mm=minimum)
     return records,priors
+
+
+def gpu_utilization():
+    """可用时报告真实设备GPU利用率；不能用显存占用冒充GPU利用率。"""
+    try:
+        result=subprocess.run(["nvidia-smi","--query-gpu=utilization.gpu,memory.used,memory.total",
+                               "--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=3,check=True)
+        values=[int(x.strip()) for x in result.stdout.splitlines()[0].split(",")]
+        return {"device_gpu_util_percent":values[0],"device_used_mib":values[1],"device_total_mib":values[2]}
+    except (OSError,ValueError,IndexError,subprocess.SubprocessError):
+        return {"device_gpu_util_percent":None}
+
+
+class BatchTrainer:
+    """实测每个FDI批量吞吐，按当前显存动态选择，不盲目占满显存。"""
+    def __init__(self,model,train,priors,budget):
+        self.model,self.priors=model,priors
+        self.rows={f:[r for r in train if r["fdi"]==f] for f in FDIS}
+        self.cache={}
+        self.batch_sizes={}
+        self.edges={f:tensor(p.edges,torch.long) for f,p in priors.items()}
+        # 全量小缓存优先放GPU；超过当前可用预算的1/4则保留CPU缓存按批上传。
+        arrays={}
+        for f in FDIS:
+            for r in self.rows[f]:
+                with np.load(r["adapted"],allow_pickle=False) as z:
+                    arrays[r["adapted"]]={k:z[k] for k in z.files}
+        cache_bytes=sum(a.nbytes for d in arrays.values() for a in d.values())
+        self.cache_device="cuda" if cache_bytes<budget*.25 else "cpu"
+        self.cache={key:{k:torch.as_tensor(a,device=self.cache_device) for k,a in d.items()} for key,d in arrays.items()}
+        emit(event="training_cache",device=self.cache_device,mib=round(cache_bytes/2**20,1),cases=len(arrays))
+        del arrays
+
+    def batch(self,rows,rng):
+        fdi=rows[0]["fdi"]
+        data=[self.cache[r["adapted"]] for r in rows]
+        d={k:torch.stack([a[k] for a in data]).to("cuda") for k in ("base","taper","local","margin","target_points")}
+        n=max(1,max(len(a["scan"]) for a in data))
+        scan=torch.zeros((len(data),n,6),device="cuda")
+        mask=torch.zeros((len(data),n),dtype=torch.bool,device="cuda")
+        for i,a in enumerate(data):
+            scan[i,:len(a["scan"])]=a["scan"].to("cuda")
+            mask[i,:len(a["scan"])]=True
+        v,r=self.model.forward_batch(d["base"],d["taper"],d["local"],d["margin"],scan,mask,
+                                      torch.full((len(data),),FDIS.index(fdi),dtype=torch.long,device="cuda"))
+        # 同牙位共享固定模板表面抽样，跨病例向量化。
+        prior=self.priors[fdi]
+        ids,bary=sample_surface(prior.v,prior.f,2048,rng)
+        points=(v[:,tensor(ids,torch.long)]*tensor(bary)[None,...,None]).sum(2)
+        target=d["target_points"][:,tensor(rng.choice(d["target_points"].shape[1],2048,replace=False),torch.long)]
+        distances=torch.cdist(points.float(),target.float()).square()
+        surface=.5*(distances.min(1).values.mean()+distances.min(2).values.mean())
+        edges=self.edges[fdi]
+        smooth=(r[:,edges[:,0]]-r[:,edges[:,1]]).square().mean()
+        return surface+.2*smooth+.02*r.square().mean()
+
+    def tune(self):
+        """真实前反向吞吐试测，不更新权重；OOM只在试测阶段回退。"""
+        self.model.train()
+        for fdi in FDIS:
+            measurements=[]
+            for count in (1,2,4,8,16,25):
+                try:
+                    self.model.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats()
+                    rng=np.random.default_rng(SEED)
+                    # 一次预热及三次计时，保持优化器未更新。
+                    loss=self.batch(self.rows[fdi][:count],rng)
+                    loss.backward()
+                    del loss
+                    torch.cuda.synchronize()
+                    start=perf_counter()
+                    for _ in range(3):
+                        self.model.zero_grad(set_to_none=True)
+                        loss=self.batch(self.rows[fdi][:count],rng)
+                        if not bool(torch.isfinite(loss)):
+                            raise FloatingPointError("nonfinite batch calibration")
+                        loss.backward()
+                        del loss
+                    torch.cuda.synchronize()
+                    throughput=3*count/max(perf_counter()-start,1e-6)
+                    measurements.append({"batch":count,"cases_per_second":round(throughput,3),
+                         "peak_mib":round(torch.cuda.max_memory_allocated()/2**20,1)})
+                except torch.cuda.OutOfMemoryError:
+                    self.model.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    break
+            if not measurements:
+                raise RuntimeError("no feasible batch")
+            # 在最高实测吞吐附近选择最小batch，避免只为填满显存而增加优化难度。
+            best=max(x["cases_per_second"] for x in measurements)
+            self.batch_sizes[fdi]=next(x["batch"] for x in measurements if x["cases_per_second"]>=best*.95)
+            emit(event="batch_calibration",fdi=fdi,selected=self.batch_sizes[fdi],measurements=measurements)
+        self.model.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
+
+    def epoch(self,rng):
+        batches=[]
+        for fdi,rows in self.rows.items():
+            n=self.batch_sizes[fdi]
+            order=rng.permutation(len(rows))
+            batches.extend([rows[int(i)] for i in order[k:k+n]] for k in range(0,len(rows),n))
+        rng.shuffle(batches)
+        return batches
 
 
 def main():
@@ -497,6 +627,7 @@ def main():
     np.random.seed(SEED)
     torch.manual_seed(SEED)
     torch.cuda.manual_seed_all(SEED)
+    torch.set_float32_matmul_precision("high")
     source=Path("/mnt/c/Users/sindre/Downloads/网格生成_邻牙已分割_冠复原_5631.db")
     out=Path(os.environ["TF_RESULTS"])/"molar6"
     out.mkdir(parents=True,exist_ok=False)
@@ -515,37 +646,39 @@ def main():
     model=Molar6Model().cuda()
     emit(event="baseline_started",cases=len(val))
     baseline=evaluate(model,val,priors,out,"prior",strict=True)
-    emit(event="training_started",steps=STEPS,seconds_limit=TRAIN_SECONDS)
+    trainer=BatchTrainer(model,train,priors,budget)
+    trainer.tune()
+    emit(event="training_started",steps=STEPS,seconds_limit=TRAIN_SECONDS,
+         batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()},**gpu_utilization())
     optim=torch.optim.AdamW(model.parameters(),lr=3e-4,weight_decay=1e-4)
     rng=np.random.default_rng(SEED)
     started=perf_counter()
     best=float("inf")
     best_step=0
     losses=[]
+    pending=[]
+    seen=0
+    torch.cuda.reset_peak_memory_stats()
     for step in range(1,STEPS+1):
-        if (step-1)%len(train)==0:
-            order=rng.permutation(len(train))
-        row=train[int(order[(step-1)%len(train)])]
-        d=load_inputs(row)
-        prior=priors[row["fdi"]]
+        if not pending:
+            pending=trainer.epoch(rng)
+        rows=pending.pop()
         model.train()
         optim.zero_grad(set_to_none=True)
-        v,residual=predict(model,row,d)
-        p=sampled_prediction(v,prior,rng)
-        target=d["target_points"][tensor(rng.choice(len(d["target_points"]),2048,replace=False),torch.long)]
-        edges=tensor(prior.edges,torch.long)
-        surface=chamfer(p,target)
-        smooth=(residual[edges[:,0]]-residual[edges[:,1]]).square().mean()
-        loss=surface+.2*smooth+.02*residual.square().mean()
+        loss=trainer.batch(rows,rng)
+        seen+=len(rows)
         if not torch.isfinite(loss):
             raise FloatingPointError("nonfinite training loss")
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
         optim.step()
         losses.append(float(loss.detach()))
-        if step%100==0:
-            emit(event="training",step=step,loss=float(np.mean(losses)),seconds=round(perf_counter()-started,2),
-                 peak_allocated_mib=round(torch.cuda.max_memory_allocated()/2**20,1))
+        if step==1 or step%100==0:
+            elapsed=perf_counter()-started
+            emit(event="training",step=step,loss=float(np.mean(losses)),seconds=round(elapsed,2),
+                 cases_seen=seen,cases_per_second=round(seen/max(elapsed,1e-6),2),
+                 peak_allocated_mib=round(torch.cuda.max_memory_allocated()/2**20,1),
+                 **gpu_utilization())
             losses.clear()
         timed_out=perf_counter()-started>=TRAIN_SECONDS
         if step in (1,500) or step%1000==0 or timed_out or step==STEPS:
@@ -578,6 +711,7 @@ def main():
          by_fdi={str(f):infer_ok[f] for f in FDIS},
          explicit_margin_cases=sum(r["margin_explicit"] for r in val))
     emit(event="complete",train_cases=len(train),val_cases=len(val),steps=step,best_step=best_step,
+         cases_seen=seen,batch_sizes={str(k):v for k,v in trainer.batch_sizes.items()},
          prior_chamfer_rms_mm=baseline,best_chamfer_rms_mm=best,seconds=round(perf_counter()-started,2),
          research_only=True,output=str(out))
 
