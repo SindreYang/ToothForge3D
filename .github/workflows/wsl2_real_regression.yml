@@ -663,19 +663,22 @@ jobs:
           wanted = defaultdict(list)
           held = set()
           with Reader(str(source)) as src, Reader(str(gate.database)) as db:
+              groups = tuple(int(value) for value in db.get_meta("source_groups"))
+              if len(groups) != len(db):
+                  raise ValueError("source_groups metadata length mismatch")
               train = {int(item["record_index"]): item for item in manifest["train"]}
               train_groups = {int(item["source_group"]) for item in train.values()}
               if len(train) != 100 or len(train_groups) != 100:
                   raise ValueError("unexpected training manifest")
               for idx in accepted:
                   row = db[idx]
-                  if int(row["source_group"]) not in train_groups:
+                  if groups[idx] not in train_groups:
                       held.add(fingerprint(src[int(row["source_case_index"])]))
               for idx, item in train.items():
                   if idx not in accepted:
                       raise ValueError("unaccepted training record")
                   row = db[idx]
-                  if int(row["variant_index"]) != 0 or int(row["source_group"]) != int(item["source_group"]):
+                  if int(row["variant_index"]) != 0 or groups[idx] != int(item["source_group"]):
                       raise ValueError("training manifest mismatch")
                   fdi = int(row["source_fdi"])
                   raw = src[int(row["source_case_index"])]
