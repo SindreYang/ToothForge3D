@@ -110,7 +110,11 @@ class CrownMeshRepair:
                 holes.append(length)
         if len(protected)!=1 or not holes or max(holes)>=protected[0]*.8:
             raise ValueError("无法按周长安全区分颈缘与缺陷孔")
-        return self._orient(*fix_hole(v,f,method="meshlib",max_hole_perimeter=max(holes)*1.001))
+        vv,ff=fix_hole(v,f,method="meshlib",max_hole_perimeter=max(holes)*1.001)
+        mesh=SindreMesh([vv,ff]).clean()
+        vv,ff=mesh.vertices,mesh.faces
+        vv,ff=CrownFDG.get_clean_source_crown(vv,ff)
+        return self._orient(vv,ff)
 
     def _reconstruction_candidates(self, v, f, margin):
         """直接复用 SindrePy 点云/水密重建，输出待验证候选。"""
