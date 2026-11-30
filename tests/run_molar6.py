@@ -680,104 +680,178 @@ def resample_margin(line):
     return sample_line(line,np.arange(128)/128.).astype(np.float32)
 
 
-def augment_conditions(records,priors,source,out):
-    """构造真实扫描缺失及仅线输入；同源所有变体固定分组、固定目标冠。"""
+# 每个进程单独持有只读LMDB及本地模板分解，不跨进程传输大网格。
+def init_augmentation_worker(prior_dir):
+    global _AUG_PRIORS
+    torch.set_num_threads(1)
+    _AUG_PRIORS={}
+    for fdi in FDIS:
+        with np.load(Path(prior_dir)/f"prior_{fdi}.npz",allow_pickle=False) as z:
+            _AUG_PRIORS[fdi]=Prior(z["vertices"],z["faces"],z["margin"])
+
+
+def augment_one_case(task):
+    """一个病例的全部增强在同一CPU进程内生成；路径与随机种子固定。"""
     from src.views import transform_points
+    i,row,source,root=task
+    priors=_AUG_PRIORS
+    counts=Counter()
+    rejected=Counter()
+    result=[]
+    with Reader(str(source)) as reader:
+        with np.load(row["adapted"],allow_pickle=False) as z:
+            original={k:z[k] for k in z.files}
+        rng=np.random.default_rng(SEED+i*7919)
+        scan=original["scan"]
+        xyz=scan[:,:3]
+        radius=np.linalg.norm(xyz,axis=1)
+        prep=None
+        try:
+            case=DentalCase(normalize_record(reader[row["source_index"]]))
+            ids=case.base_vertex_ids
+            if len(ids):
+                ids=np.sort(rng.choice(ids,min(1024,len(ids)),replace=False))
+                with np.load(row["path"],allow_pickle=False) as z:
+                    transform,center=z["world_to_local"],z["center"]
+                normals=np.asarray(SindreMesh([case.vertices,case.faces]).vertex_normals,np.float32)[ids]
+                prep=np.column_stack((transform_points(case.vertices[ids],transform)-center,
+                     normals@transform[:3,:3].T)).astype(np.float32)
+        except (ValueError,RuntimeError,TypeError,KeyError):
+            rejected["preparation_error"]+=1
+        seen=set()
+        for mode in AUG_MODES:
+            line=original["margin"].copy()
+            if mode.startswith("line_"):
+                points=np.empty((0,6),np.float32)
+                if mode=="line_sparse": line=resample_margin(line[::4])
+                if mode=="line_noise": line=resample_margin(line+rng.normal(0,.02,line.shape))
+            elif mode=="preparation_only":
+                if prep is None or not len(prep):
+                    rejected["preparation_unavailable"]+=1
+                    continue
+                points=prep.copy()
+            elif not len(scan):
+                rejected["empty_source_scan"]+=1
+                continue
+            elif mode=="full": points=scan.copy()
+            elif mode=="md_positive": points=scan[xyz[:,0]>=-1.]
+            elif mode=="md_negative": points=scan[xyz[:,0]<=1.]
+            elif mode=="bl_positive": points=scan[xyz[:,1]>=-1.]
+            elif mode=="bl_negative": points=scan[xyz[:,1]<=1.]
+            elif mode.startswith("radius_"): points=scan[radius<=float(mode.split("_")[1])]
+            elif mode=="missing_neighbor":
+                x=xyz[:,0]*rng.choice((-1.,1.))
+                points=scan[~((x>2.)&(x<12.))]
+            elif mode=="sector_missing":
+                theta=rng.uniform(-np.pi,np.pi)
+                points=scan[xyz[:,:2]@np.array([np.cos(theta),np.sin(theta)])<=2.]
+            else:
+                n={"random_half":len(scan)//2,"sparse_128":128,"sparse_32":32,
+                   "noise_dropout":len(scan)//3}[mode]
+                points=scan[np.sort(rng.choice(len(scan),max(1,min(n,len(scan))),replace=False))].copy()
+                if mode=="noise_dropout":
+                    points[:,:3]+=np.clip(rng.normal(0,.05,points[:,:3].shape),-.15,.15)
+                    points[:,3:]+=rng.normal(0,.05,points[:,3:].shape)
+                    points[:,3:]/=np.maximum(np.linalg.norm(points[:,3:],axis=1,keepdims=True),1e-8)
+            if not len(points) and not mode.startswith("line_"):
+                rejected["empty_crop"]+=1
+                continue
+            points=np.asarray(points,np.float32)
+            ordered=points[np.lexsort(points.T[::-1])] if len(points) else points
+            digest=hashlib.sha256(line.tobytes()+ordered.tobytes()).hexdigest()
+            if digest in seen:
+                rejected["duplicate_condition"]+=1
+                continue
+            seen.add(digest)
+            prior=priors[row["fdi"]]
+            payload={"scan":points,"margin":line}
+            if mode in ("line_sparse","line_noise"):
+                base,taper,local=prior.adapt(line,points)
+                payload.update(base=base,taper=taper)
+            else:
+                base,taper=original["base"],original["taper"]
+                if len(points):
+                    distance,index=cKDTree(points[:,:3]).query(base)
+                    local=np.column_stack((np.clip(points[index,:3]-base,-10.,10.)/10.,
+                             np.minimum(distance,10.)/10.,np.ones(len(base)))).astype(np.float32)
+                else:
+                    local=np.zeros((len(base),5),np.float32)
+            payload["local"]=local
+            if not all(np.isfinite(x).all() for x in payload.values()) or np.any(taper[prior.ring]!=0):
+                raise ValueError("invalid augmented condition")
+            arc_parameter(base[prior.ring])
+            path=root/f"{i:03d}_{mode}.npz"
+            np.savez(path,**payload)
+            result.append({**row,"mode":mode,"condition_digest":digest,"original_adapted":row["adapted"],"adapted":str(path),"scan_count":len(points)})
+            counts[(row["split"],mode)]+=1
+    return i,result,counts,rejected
+
+
+def augmentation_worker_count():
+    """根据CPU亲和性与可用内存选择进程数，避免影响同机其他任务。"""
+    try:
+        cpus=len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpus=os.cpu_count() or 1
+    available=4*2**30
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                available=int(line.split()[1])*1024
+                break
+    except (OSError,ValueError,IndexError):
+        pass
+    # WSL/cgroup环境若存在额外限制，也按限制计算余量。
+    try:
+        limit=Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if limit!="max":
+            available=min(available,max(0,int(limit)-int(Path("/sys/fs/cgroup/memory.current").read_text())))
+    except (OSError,ValueError):
+        pass
+    memory_workers=max(1,int((available-max(2*2**30,available*.2))/(1536*2**20)))
+    workers=max(1,min(12,cpus-2,memory_workers,220))
+    return workers,cpus,available
+
+
+def augment_conditions(records,priors,source,out):
+    """并行构造退化输入；主进程汇总并保留固定顺序和组隔离门禁。"""
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    import multiprocessing as mp
     root=out/"conditions"
     root.mkdir()
     counts=Counter()
     rejected=Counter()
     result=[]
     start=perf_counter()
-    with Reader(str(source)) as reader:
-        for i,row in enumerate(records):
-            with np.load(row["adapted"],allow_pickle=False) as z:
-                original={k:z[k] for k in z.files}
-            rng=np.random.default_rng(SEED+i*7919)
-            scan=original["scan"]
-            xyz=scan[:,:3]
-            radius=np.linalg.norm(xyz,axis=1)
-            prep=None
-            try:
-                case=DentalCase(normalize_record(reader[row["source_index"]]))
-                ids=case.base_vertex_ids
-                if len(ids):
-                    ids=np.sort(rng.choice(ids,min(1024,len(ids)),replace=False))
-                    with np.load(row["path"],allow_pickle=False) as z:
-                        transform,center=z["world_to_local"],z["center"]
-                    normals=np.asarray(SindreMesh([case.vertices,case.faces]).vertex_normals,np.float32)[ids]
-                    prep=np.column_stack((transform_points(case.vertices[ids],transform)-center,
-                         normals@transform[:3,:3].T)).astype(np.float32)
-            except (ValueError,RuntimeError,TypeError,KeyError):
-                rejected["preparation_error"]+=1
-            seen=set()
-            for mode in AUG_MODES:
-                line=original["margin"].copy()
-                if mode.startswith("line_"):
-                    points=np.empty((0,6),np.float32)
-                    if mode=="line_sparse": line=resample_margin(line[::4])
-                    if mode=="line_noise": line=resample_margin(line+rng.normal(0,.02,line.shape))
-                elif mode=="preparation_only":
-                    if prep is None or not len(prep):
-                        rejected["preparation_unavailable"]+=1
-                        continue
-                    points=prep.copy()
-                elif not len(scan):
-                    rejected["empty_source_scan"]+=1
-                    continue
-                elif mode=="full": points=scan.copy()
-                elif mode=="md_positive": points=scan[xyz[:,0]>=-1.]
-                elif mode=="md_negative": points=scan[xyz[:,0]<=1.]
-                elif mode=="bl_positive": points=scan[xyz[:,1]>=-1.]
-                elif mode=="bl_negative": points=scan[xyz[:,1]<=1.]
-                elif mode.startswith("radius_"): points=scan[radius<=float(mode.split("_")[1])]
-                elif mode=="missing_neighbor":
-                    x=xyz[:,0]*rng.choice((-1.,1.))
-                    points=scan[~((x>2.)&(x<12.))]
-                elif mode=="sector_missing":
-                    theta=rng.uniform(-np.pi,np.pi)
-                    points=scan[xyz[:,:2]@np.array([np.cos(theta),np.sin(theta)])<=2.]
-                else:
-                    n={"random_half":len(scan)//2,"sparse_128":128,"sparse_32":32,
-                       "noise_dropout":len(scan)//3}[mode]
-                    points=scan[np.sort(rng.choice(len(scan),max(1,min(n,len(scan))),replace=False))].copy()
-                    if mode=="noise_dropout":
-                        points[:,:3]+=np.clip(rng.normal(0,.05,points[:,:3].shape),-.15,.15)
-                        points[:,3:]+=rng.normal(0,.05,points[:,3:].shape)
-                        points[:,3:]/=np.maximum(np.linalg.norm(points[:,3:],axis=1,keepdims=True),1e-8)
-                if not len(points) and not mode.startswith("line_"):
-                    rejected["empty_crop"]+=1
-                    continue
-                points=np.asarray(points,np.float32)
-                ordered=points[np.lexsort(points.T[::-1])] if len(points) else points
-                digest=hashlib.sha256(line.tobytes()+ordered.tobytes()).hexdigest()
-                if digest in seen:
-                    rejected["duplicate_condition"]+=1
-                    continue
-                seen.add(digest)
-                prior=priors[row["fdi"]]
-                payload={"scan":points,"margin":line}
-                if mode in ("line_sparse","line_noise"):
-                    base,taper,local=prior.adapt(line,points)
-                    payload.update(base=base,taper=taper)
-                else:
-                    base,taper=original["base"],original["taper"]
-                    if len(points):
-                        distance,index=cKDTree(points[:,:3]).query(base)
-                        local=np.column_stack((np.clip(points[index,:3]-base,-10.,10.)/10.,
-                                 np.minimum(distance,10.)/10.,np.ones(len(base)))).astype(np.float32)
-                    else:
-                        local=np.zeros((len(base),5),np.float32)
-                payload["local"]=local
-                if not all(np.isfinite(x).all() for x in payload.values()) or np.any(taper[prior.ring]!=0):
-                    raise ValueError("invalid augmented condition")
-                arc_parameter(base[prior.ring])
-                path=root/f"{i:03d}_{mode}.npz"
-                np.savez(path,**payload)
-                result.append({**row,"mode":mode,"condition_digest":digest,"original_adapted":row["adapted"],"adapted":str(path),"scan_count":len(points)})
-                counts[(row["split"],mode)]+=1
-            if (i+1)%20==0:
-                emit(event="augmentation_progress",originals=i+1,conditions=len(result),seconds=round(perf_counter()-start,2))
+    workers,cpus,available=augmentation_worker_count()
+    # spawn隔离父进程CUDA上下文；原生库线程限制避免进程×线程过量竞争。
+    variables=("OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS","VTK_SMP_MAX_THREADS","TBB_NUM_THREADS","CUDA_VISIBLE_DEVICES")
+    old={key:os.environ.get(key) for key in variables}
+    for key in variables:
+        os.environ[key]="" if key=="CUDA_VISIBLE_DEVICES" else "1"
+    emit(event="augmentation_parallel_started",workers=workers,cpu_affinity=cpus,
+         available_memory_mib=round(available/2**20,1),cases=len(records),device="cpu")
+    completed={}
+    try:
+        with ProcessPoolExecutor(max_workers=workers,mp_context=mp.get_context("spawn"),
+                                 initializer=init_augmentation_worker,initargs=(str(out),)) as pool:
+            futures=[pool.submit(augment_one_case,(i,row,str(source),root)) for i,row in enumerate(records)]
+            for future in as_completed(futures):
+                i,rows,c,r=future.result()
+                completed[i]=rows
+                counts.update(c)
+                rejected.update(r)
+                if len(completed)%20==0 or len(completed)==len(records):
+                    emit(event="augmentation_progress",originals=len(completed),conditions=sum(map(len,completed.values())),
+                         workers=workers,seconds=round(perf_counter()-start,2))
+    finally:
+        for key,value in old.items():
+            if value is None:
+                os.environ.pop(key,None)
+            else:
+                os.environ[key]=value
+    for i in range(len(records)):
+        result.extend(completed[i])
     train=[r for r in result if r["split"]=="train"]
     val=[r for r in result if r["split"]=="val"]
     a,b={r["group"] for r in train},{r["group"] for r in val}
