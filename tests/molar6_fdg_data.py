@@ -55,7 +55,7 @@ def prepare_molar6(exp):
                 raise ValueError("augmentation path mismatch")
 
     # 每个病例先转换其真实目标冠；同颈缘共享 FDG，噪声颈缘按实际输入框重新编码。
-    cache_root=exp.project/"outputs/training/molar6_wide_fdg_cache_v1"
+    cache_root=exp.project/"outputs/training/molar6_wide_fdg_cache_v2"
     cache_root.mkdir(parents=True,exist_ok=True)
     manifest_hash=hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     cases,bank,held=[],[],[]
@@ -101,6 +101,7 @@ def prepare_molar6(exp):
                 if views.ndim!=3 or views.shape[0]!=3 or not torch.isfinite(views).all():
                     raise ValueError("invalid full scan view features")
                 zero_views=torch.zeros_like(views)
+                save_atomic(views,case_dir/"full_views.pt")
                 size=torch.tensor([np.ptp(v[:,0]),np.ptp(v[:,1]),v[:,2].max()-line[:,2].mean()],dtype=torch.float32)
                 if not torch.isfinite(size).all() or not (size>0).all():
                     raise ValueError("invalid source crown size")
@@ -153,9 +154,11 @@ def prepare_molar6(exp):
                         points=torch.zeros((4096,6))
                         labels=torch.zeros(4096,dtype=torch.long)
                     vf,vm,vs=zero_views,torch.zeros(3,dtype=torch.bool),torch.zeros(3)
+                    view_file=None
                     # 只在与真实扫描相符的完整/预备体模式使用离线图像；不将完整视图泄漏给缺损输入。
                     if row["mode"]=="full":
                         vf=views
+                        view_file=str(case_dir/"full_views.pt")
                         vm=torch.as_tensor(full["view_mask"],dtype=torch.bool)
                         vs=torch.as_tensor(full["view_scale_mm"],dtype=torch.float32)
                     elif row["mode"]=="preparation_only":
@@ -163,15 +166,17 @@ def prepare_molar6(exp):
                             rng=random.Random(1024+gi),scan_mode="preparation",include_opposite=False,
                             image_encoder=encoder,image_size=256)
                         vf=torch.as_tensor(prep["view_features"],dtype=torch.float32)
+                        save_atomic(vf,case_dir/"prep_views.pt")
+                        view_file=str(case_dir/"prep_views.pt")
                         vm=torch.as_tensor(prep["view_mask"],dtype=torch.bool)
                         vs=torch.as_tensor(prep["view_scale_mm"],dtype=torch.float32)
                     condition={"jaw":torch.tensor(dental.jaw),"target_position":torch.tensor(dental.target_position),
                         "size":size,"size_known":torch.tensor(False),"jaw_points":points,"jaw_labels":labels,
-                        "jaw_present":torch.tensor(bool(len(scan))),"view_features":vf,"view_mask":vm,"view_scale_mm":vs}
+                        "jaw_present":torch.tensor(bool(len(scan))),"view_shape":list(vf.shape),"view_file":view_file,"view_mask":vm,"view_scale_mm":vs}
                     path=case_dir/f"condition_{j:02d}.pt"
                     save_atomic(condition,path)
                     entry={"file":str(path),"target":str(target_path),"mode":row["mode"],"slot":j,
-                           "group_index":gi,"split":"train" if row["split"]=="train" else "holdout","fdi":int(row["fdi"])}
+                           "group_index":gi,"original_path":first["path"],"split":"train" if row["split"]=="train" else "holdout","fdi":int(row["fdi"])}
                     entries.append(entry)
                     if row["mode"]=="full":
                         base=entry
@@ -191,13 +196,16 @@ def prepare_molar6(exp):
     return cases,bank,held
 
 
-def load_molar6_case(exp,entry):
+def load_molar6_case(exp,entry,*,evaluation=False):
     target=torch.load(entry["target"],map_location="cpu",weights_only=True)
     geometry=target.pop("geometry")
     condition=torch.load(entry["file"],map_location="cpu",weights_only=True)
-    # 对照原始目标只在验收时读取；训练时复用目标 FDG 几何监督。
-    source=exp.molar_originals[entry["group_index"]]
-    with np.load(source,allow_pickle=False) as z:
-        vertices,faces=z["vertices"].copy(),z["faces"].copy()
+    shape=condition.pop("view_shape")
+    view_file=condition.pop("view_file")
+    condition["view_features"]=torch.load(view_file,map_location="cpu",weights_only=True) if view_file else torch.zeros(shape,dtype=torch.float32)
+    vertices,faces=None,None
+    if evaluation:
+        with np.load(entry["original_path"],allow_pickle=False) as z:
+            vertices,faces=z["vertices"].copy(),z["faces"].copy()
     return {"sample":{**target,**condition},"geometry":geometry,"vertices":vertices,"faces":faces,
         "split":entry["split"],"fdi":entry["fdi"],"slot":entry["group_index"]*100+entry["slot"],"mode":entry["mode"]}
