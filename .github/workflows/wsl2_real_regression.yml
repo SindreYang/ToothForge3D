@@ -176,6 +176,7 @@ jobs:
             echo "SINDRE_SNAPSHOT=$snapshot"
             echo "PYTHONPATH=$PYTHONPATH"
           } >> "$GITHUB_ENV"
+      # [meshlib-sdf-test] This commit runs only the local geometry experiment.
       - name: Run MeshLib BVH SDF regression on FDI 36 (local only)
         if: steps.setup.outcome == 'success' && steps.setup.outputs.meshlib_sdf_test == 'true'
         shell: bash
