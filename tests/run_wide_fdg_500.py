@@ -363,6 +363,31 @@ class MultiCaseExperiment:
                        "prediction_failures":len(selected)-len(mesh)})
         model.train()
 
+    @torch.no_grad()
+    def evaluate_degraded(self, model, cases, step):
+        model.eval()
+        for mode, offset in (("views_without_jaw",100),("jaw_without_views",200),("margin_only",300)):
+            rows = []
+            for case in cases:
+                if case["split"] != "holdout":
+                    continue
+                sample = dict(case["sample"])
+                if mode != "jaw_without_views":
+                    for k in ("jaw_points","jaw_labels","jaw_present"):
+                        sample[k] = torch.zeros_like(sample[k])
+                if mode != "views_without_jaw":
+                    for k in ("view_features","view_mask","view_scale_mm"):
+                        sample[k] = torch.zeros_like(sample[k])
+                sample["size_known"] = torch.tensor(False)
+                result = self.evaluate_case(model,{**case,"slot":case["slot"]+offset,"sample":sample},step)
+                rows.append(result)
+            meshes = [x["mesh"] for x in rows if "surface_p95_mm" in x.get("mesh",{})]
+            self.emit({"event":"degraded_holdout_summary","mode":mode,"step":step,"cases":len(rows),
+                       "mean_iou":float(np.mean([x.get("iou",0.) for x in rows])),
+                       "decoded_cases":len(meshes),"topology_pass_count":sum(bool(x.get("topology_pass")) for x in meshes),
+                       "surface_p95_mm":float(np.mean([x["surface_p95_mm"] for x in meshes])) if meshes else None})
+        model.train()
+
     def prepare_augmented_bank(self, ds, train):
         """先固定增强条件，复用原始 FDG 监督；训练阶段不重复渲染或增强。"""
         from collections import Counter
@@ -479,9 +504,18 @@ class MultiCaseExperiment:
                     continue
                 manifest["train"].append({"record_index":idx,"source_group":group,"fdi":int(row["source_fdi"])})
                 selected_groups.add(group)
+            for idx in candidates:
+                group = groups[idx]
+                if group not in val or group in selected_groups:
+                    continue
+                row = ds.reader[idx]
+                if int(row["variant_index"]) != 0:
+                    continue
+                manifest["holdout"].append({"record_index":idx,"source_group":group,"fdi":int(row["source_fdi"])})
+                selected_groups.add(group)
             (self.output/"multi_case_manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
             seen = set()
-            for split,count in (("train",100),("holdout",3)):
+            for split,count in (("train",100),("holdout",len(val))):
                 if len(manifest[split])!=count:
                     raise ValueError("invalid manifest size")
                 for slot,entry in enumerate(manifest[split]):
@@ -505,7 +539,7 @@ class MultiCaseExperiment:
             raise ValueError("expected exactly 2000 prepared training samples")
         for case in train:
             self.prepare_case(case)
-        self.emit({"event":"manifest_verified","train_cases":len(train),"holdout_cases":3,
+        self.emit({"event":"manifest_verified","train_cases":len(train),"holdout_cases":len(cases)-len(train),
                    "group_overlap":0,"train_fdi":[x["fdi"] for x in train],
                    "holdout_fdi":[x["fdi"] for x in cases if x["split"]=="holdout"]})
         sample = train[0]["sample"]
@@ -540,14 +574,33 @@ class MultiCaseExperiment:
         rng = np.random.default_rng(self.report["seed"])
         self.report.update(initial_loss=float(initial_loss),model_parameters=sum(p.numel() for p in model.parameters()),
                            trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
-        self.evaluate_all(model,cases,epoch)
+        monitor = train[:10]+[x for x in cases if x["split"]=="holdout"]
+        resume_dir = self.project/"outputs"/"training"/("wide-fdg-aug500-"+os.environ.get("GITHUB_RUN_ID",self.output.name))
+        resume_dir.mkdir(parents=True,exist_ok=True)
+        resume_file = resume_dir/"resume.pt"
+        start_step = 0
+        if resume_file.exists():
+            state = torch.load(resume_file,map_location="cpu",weights_only=True)
+            if state["bank_size"]!=len(bank) or state["step"]%len(bank)!=0 or state["step"]>self.report["steps"]:
+                raise ValueError("invalid epoch checkpoint")
+            model.load_state_dict(state["model"],strict=True)
+            opt.load_state_dict(state["optimizer"])
+            start_step = state["step"]
+            del state
+            self.emit({"event":"resume","step":start_step,"epoch":start_step//len(bank)})
+        self.evaluate_all(model,monitor,start_step)
+        self.evaluate_degraded(model,monitor,start_step)
         torch.cuda.reset_peak_memory_stats()
         started = perf_counter()
         accum = {}
-        for step in range(epoch+1,epoch+self.report["steps"]+1):
+        step = start_step
+        for step in range(start_step+1,self.report["steps"]+1):
             i = (step-epoch-1)%len(bank)
             if i==0:
-                order = rng.permutation(len(bank))
+                epoch_seed = self.report["seed"] + (step-1)//len(bank)
+                set_global_seeds(epoch_seed)
+                generator.manual_seed(self.report["query_seed"] + (step-1)//len(bank))
+                order = np.random.default_rng(epoch_seed).permutation(len(bank))
             case = self.load_augmented_case(train,bank[int(order[i])])
             self.activate(case)
             opt.zero_grad(set_to_none=True)
@@ -565,7 +618,11 @@ class MultiCaseExperiment:
                            "peak_reserved_mib":torch.cuda.max_memory_reserved()/2**20,
                            "elapsed_seconds":perf_counter()-started})
                 accum = {}
-            if (step-epoch)%(5*len(bank))==0:
+            if step%len(bank)==0:
+                tmp = resume_file.with_suffix(".tmp")
+                torch.save({"model":model.state_dict(),"optimizer":opt.state_dict(),"step":step,"bank_size":len(bank)},tmp)
+                tmp.replace(resume_file)
+            if step%(20*len(bank))==0:
                 save_checkpoint(save_path=str(self.output/f"joint_{step}.pt"),network=model,optimizer=opt,
                                 loss=float(loss.detach()),curr_iter=step,save_best_only=False,
                                 extra_info={"fdg_schema":"toothforge3d_fdg_v3","model_config":asdict(self.mc),
@@ -576,8 +633,8 @@ class MultiCaseExperiment:
                                     "source_epoch":self.report["source_epoch"],
                                     "initial_checkpoint":self.report["initial_checkpoint"],
                                     "query_seed":self.report["query_seed"],"seed":self.report["seed"]})
-                if (step-epoch)%(20*len(bank))==0:
-                    self.evaluate_all(model,cases,step)
+                self.evaluate_all(model,cases if step==self.report["steps"] else monitor,step)
+                self.evaluate_degraded(model,monitor,step)
         self.report.update(complete=True,completed_epochs=(step-epoch)//len(bank),elapsed_seconds=perf_counter()-started)
         self.save()
 
