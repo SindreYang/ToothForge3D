@@ -16,7 +16,7 @@ concurrency:
 jobs:
   real-regression:
     # Only this trusted internal branch (never fork PRs).
-    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/scan-only-fdg-pipeline') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    if: github.repository == 'SindreYang/ToothForge3D' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'feat/scan-only-fdg-pipeline' || github.head_ref == 'feat/fdg-single-case-fit')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 1440
     env:
@@ -99,6 +99,44 @@ jobs:
             model_only=true
             reconstruct_only=true
           fi
+          single_case_only=false
+          if git log -1 --format=%B | grep -Fxq '[single-case-fit]' || [[ "${GITHUB_HEAD_REF:-}" == "feat/fdg-single-case-fit" ]]; then
+            model_only=true
+            single_case_only=true
+            persist_only=false
+            diagnostic_only=false
+            loss_only=false
+            train_only=false
+            infer_only=false
+            formal_only=false
+            reconstruct_only=false
+          fi
+          prior_selection=false
+          if git log -1 --format=%B | grep -Fxq '[prior-selection]'; then
+            prior_selection=true
+          fi
+          template_validation=false
+          if git log -1 --format=%B | grep -Fxq '[template-validation]'; then
+            template_validation=true
+          fi
+          fdg_diagnosis=false
+          if git log -1 --format=%B | grep -Fxq '[fdg-diagnosis]'; then
+            fdg_diagnosis=true
+          fi
+          mesh_repair=false
+          if git log -1 --format=%B | grep -Fxq '[mesh-repair]'; then
+            mesh_repair=true
+          fi
+          isotropic_test=false
+          if git log -1 --format=%B | grep -Fxq '[isotropic-test]'; then
+            isotropic_test=true
+          fi
+          echo "isotropic_test=$isotropic_test" >> "$GITHUB_OUTPUT"
+          echo "mesh_repair=$mesh_repair" >> "$GITHUB_OUTPUT"
+          echo "fdg_diagnosis=$fdg_diagnosis" >> "$GITHUB_OUTPUT"
+          echo "template_validation=$template_validation" >> "$GITHUB_OUTPUT"
+          echo "prior_selection=$prior_selection" >> "$GITHUB_OUTPUT"
+          echo "single_case_only=$single_case_only" >> "$GITHUB_OUTPUT"
           echo "reconstruct_only=$reconstruct_only" >> "$GITHUB_OUTPUT"
           echo "formal_only=$formal_only" >> "$GITHUB_OUTPUT"
           echo "infer_only=$infer_only" >> "$GITHUB_OUTPUT"
@@ -228,7 +266,7 @@ jobs:
           "$TF_PYTHON" -m tests.diagnose_remaining >"$TF_RESULTS/diagnostic.log" 2>&1
           cat "$TF_RESULTS/diagnostic_aggregate.json"
       - name: Stage 2 model acceptance using checked local data
-        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true' && steps.setup.outputs.formal_only != 'true' && steps.setup.outputs.reconstruct_only != 'true'
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.model_only == 'true' && steps.setup.outputs.loss_only != 'true' && steps.setup.outputs.train_only != 'true' && steps.setup.outputs.infer_only != 'true' && steps.setup.outputs.formal_only != 'true' && steps.setup.outputs.reconstruct_only != 'true' && steps.setup.outputs.single_case_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -586,4 +624,725 @@ jobs:
               save()
               print(json.dumps({"complete":report["complete"],"evaluations":len(report["results"]),
                                 "peak_reserved_mib":report["peak_reserved_mib"]}),flush=True)
+          PY
+      - name: Single-case fitting preflight
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true' && steps.setup.outputs.mesh_repair != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/prepare_ptv3_wheels.sh
+          "$TF_PYTHON" -m py_compile tests/run_single_case_fit.py
+          "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
+      - name: Single-case fitting and threshold comparison
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection != 'true' && steps.setup.outputs.template_validation != 'true' && steps.setup.outputs.fdg_diagnosis != 'true' && steps.setup.outputs.mesh_repair != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -u -m tests.run_single_case_fit 2>&1 | tee "$TF_RESULTS/single_case.log"
+
+      - name: Select representative real crown priors (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.single_case_only == 'true' && steps.setup.outputs.prior_selection == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -u - <<'PY'
+          import hashlib
+          import json
+          import os
+          from collections import defaultdict
+          from pathlib import Path
+          
+          import numpy as np
+          from sindre.lmdb import Reader
+          from sindre.utils3d.sindremesh import SindreMesh
+          from process.extract_simple import get_target_fdi
+          from tests.run_model_regression import ModelRegression
+          
+          project = Path(os.environ["TF_PROJECT"])
+          source = Path(os.environ["TF_DB"])
+          output = Path(os.environ["TF_RESULTS"]) / "shape_priors"
+          output.mkdir(parents=True, exist_ok=False)
+          raw_path = Path("/mnt/c/Users/sindre/Downloads/网格生成_邻牙已分割_冠复原_5631.db")
+          if not raw_path.exists():
+              raise FileNotFoundError("Original LMDB unavailable on this runner")
+          manifest = json.loads((project / "outputs/regression/runs/46278601185-1/multi_case_manifest.json").read_text())
+          gate = ModelRegression(project, source, output)
+          accepted = set(gate.check_data())
+          
+          def fingerprint(row):
+              d = row["design_mesh"]
+              h = hashlib.sha256()
+              for key, dtype in (("vertices", "<f4"), ("faces", "<i8")):
+                  arr = np.ascontiguousarray(d[key], dtype=dtype)
+                  h.update(np.asarray(arr.shape, dtype="<i8").tobytes())
+                  h.update(arr.tobytes())
+              return h.hexdigest()
+          
+          # Use only the fixed training split, exclude all other accepted source groups.
+          candidates = defaultdict(list)
+          wanted = defaultdict(list)
+          held = set()
+          with Reader(str(source)) as src, Reader(str(gate.database)) as db:
+              groups = tuple(int(value) for value in db.get_meta("source_groups"))
+              if len(groups) != len(db):
+                  raise ValueError("source_groups metadata length mismatch")
+              train = {int(item["record_index"]): item for item in manifest["train"]}
+              train_groups = {int(item["source_group"]) for item in train.values()}
+              if len(train) != 100 or len(train_groups) != 100:
+                  raise ValueError("unexpected training manifest")
+              for idx in accepted:
+                  row = db[idx]
+                  if groups[idx] not in train_groups:
+                      held.add(fingerprint(src[int(row["source_case_index"])]))
+              for idx, item in train.items():
+                  if idx not in accepted:
+                      raise ValueError("unaccepted training record")
+                  row = db[idx]
+                  if int(row["variant_index"]) != 0 or groups[idx] != int(item["source_group"]):
+                      raise ValueError("training manifest mismatch")
+                  fdi = int(row["source_fdi"])
+                  raw = src[int(row["source_case_index"])]
+                  if get_target_fdi(raw, idx) != fdi:
+                      raise ValueError("source FDI mismatch")
+                  digest = fingerprint(raw)
+                  if digest in held:
+                      continue
+                  v = np.asarray(row["target_vertices"], dtype=np.float64)
+                  f = np.asarray(row["target_faces"], dtype=np.int64)
+                  margin = np.asarray(row["margin_line"], dtype=np.float64)
+                  wanted[digest].append((idx, fdi, v, f, margin))
+          
+          # Confirm each candidate is present in the original 5631-case LMDB.
+          # No case IDs, geometry or patient fields are written to CI logs.
+          matches = defaultdict(list)
+          with Reader(str(raw_path)) as raw:
+              count = len(raw)
+              for i in range(count):
+                  row = raw[i]
+                  try:
+                      digest = fingerprint(row)
+                  except (KeyError, TypeError, ValueError):
+                      continue
+                  if digest in wanted:
+                      matches[digest].append((i, get_target_fdi(row, i)))
+          
+          def descriptor(v, f, margin):
+              if len(v) < 4 or len(f) < 4 or not np.isfinite(v).all():
+                  return None
+              tri = v[f]
+              area = np.linalg.norm(np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0]), axis=1)*.5
+              if np.any(area <= 1e-10):
+                  return None
+              edges = np.sort(np.concatenate([f[:, [0,1]], f[:, [1,2]], f[:, [2,0]]]), axis=1)
+              edges, counts = np.unique(edges, axis=0, return_counts=True)
+              if np.any(counts > 2):
+                  return None
+              boundary = edges[counts == 1]
+              if not len(boundary):
+                  return None
+              _, degree = np.unique(boundary.ravel(), return_counts=True)
+              if np.any(degree != 2):
+                  return None
+              from scipy.sparse import coo_matrix
+              from scipy.sparse.csgraph import connected_components
+              graph = coo_matrix((np.ones(len(edges)), (edges[:,0], edges[:,1])), shape=(len(v),len(v))).tocsr()
+              n, labels = connected_components(graph, directed=False)
+              if len(np.unique(labels[np.unique(f)])) != 1:
+                  return None
+              graph_b = coo_matrix((np.ones(len(boundary)), (boundary[:,0],boundary[:,1])), shape=(len(v),len(v))).tocsr()
+              _, blabels = connected_components(graph_b, directed=False)
+              if len(np.unique(blabels[boundary.ravel()])) != 1:
+                  return None
+              center = margin.mean(0)
+              size = np.array([np.ptp(v[:,0]),np.ptp(v[:,1]),v[:,2].max()-center[2]])
+              if np.any(size <= 0):
+                  return None
+              rng = np.random.default_rng(1024)
+              ids = rng.choice(len(f), 4096, p=area/area.sum())
+              uv = rng.random((4096,2))
+              uv[uv.sum(1)>1] = 1-uv[uv.sum(1)>1]
+              t = tri[ids]
+              pts = t[:,0]+uv[:,0,None]*(t[:,1]-t[:,0])+uv[:,1,None]*(t[:,2]-t[:,0])
+              normalized = (pts-center)/size
+              hist, _ = np.histogramdd(normalized, bins=(8,8,8), range=((-1,1),(-1,1),(-.5,1.5)))
+              hist = hist.ravel()/max(hist.sum(),1)
+              return np.concatenate((np.log(size), 4*np.sqrt(hist))), size
+          
+          for digest, rows in wanted.items():
+              for idx, fdi, v, f, margin in rows:
+                  ids = [i for i, tooth in matches[digest] if tooth == fdi]
+                  if not ids:
+                      continue
+                  desc = descriptor(v, f, margin)
+                  if desc is not None:
+                      features, size = desc
+                      candidates[fdi].append(dict(record_index=idx, original_index=ids[0], fdi=fdi,
+                                                 v=v, f=f, margin=margin, features=features, size=size))
+          
+          # Select a representative real crown (medoid) per exact FDI, not an averaged mesh.
+          # Keep up to three alternatives until six class mapping has been confirmed.
+          report = {"source_count": count, "train_records": len(train), "classes": {},
+                    "selection": "training_only_per_fdi_medoid", "six_class_mapping": None}
+          for fdi, rows in sorted(candidates.items()):
+              x = np.stack([r["features"] for r in rows])
+              distances = np.linalg.norm(x[:,None]-x[None,:],axis=-1).mean(1)
+              group = []
+              for rank, k in enumerate(np.argsort(distances)[:3],1):
+                  row = rows[int(k)]
+                  stem = f"fdi_{fdi}_rank_{rank}"
+                  SindreMesh([row["v"], row["f"]]).save(str(output / (stem+".ply")))
+                  np.save(output / (stem+"_margin.npy"), row["margin"])
+                  group.append({"rank": rank, "original_index": row["original_index"],
+                                "record_index": row["record_index"], "size_mm": row["size"].tolist(),
+                                "mean_distance": float(distances[k]), "mesh": stem+".ply"})
+              report["classes"][str(fdi)] = {"eligible": len(rows), "candidates": group}
+          (output/"manifest.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+          print(json.dumps({"source_count":count,"eligible":sum(map(len,candidates.values())),
+                            "fdi_counts":{str(k):len(v) for k,v in sorted(candidates.items())},
+                            "exported":sum(len(v["candidates"]) for v in report["classes"].values()),
+                            "output":str(output)}, ensure_ascii=False))
+          if not candidates:
+              raise ValueError("No matched and eligible source crowns")
+          PY
+
+      - name: Validate 28 fixed crown templates (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.template_validation == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -u - <<'PY'
+          import json
+          import os
+          import re
+          from collections import Counter
+          from pathlib import Path
+          from time import perf_counter
+          
+          import numpy as np
+          import torch
+          from sindre.utils3d.sindremesh import SindreMesh
+          from src.utils import CrownFDG, FDGConfig
+          
+          project = Path(os.environ["TF_PROJECT"])
+          root = project / "outputs/regression/runs/46360587306-1/ok/开口补了邻接的24个牙冠"
+          out = Path(os.environ["TF_RESULTS"]) / "template_validation"
+          out.mkdir(parents=True, exist_ok=False)
+          expected = {q*10+i for q in range(1,5) for i in range(1,8)}
+          converter = CrownFDG(FDGConfig(resolution=128))
+          report = {"source":str(root), "resolution":128, "expected_fdi":sorted(expected),
+                    "limits_mm":{"surface_p95_mm":.5,"surface_sample_max_mm":.5,"margin_to_surface_max_mm":.5},
+                    "frame":"template_arch_provisional_not_scan_verified",
+                    "results":[], "complete":False}
+          def save():
+              (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+          
+          if not root.is_dir():
+              raise FileNotFoundError("User-specified template directory is not accessible")
+          files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in {".ply",".stl",".obj",".off",".vtp"})
+          report["files"] = [str(p.relative_to(root)) for p in files]
+          report["file_count"] = len(files)
+          save()
+          print(json.dumps({"event":"inventory","mesh_files":len(files),"names":report["files"]},ensure_ascii=False),flush=True)
+          entries = []
+          for i,path in enumerate(files):
+              numbers = {int(n) for n in re.findall(r"(?<![0-9])([1-4][1-7])(?![0-9])",path.stem)}
+              fdi = next(iter(numbers)) if len(numbers)==1 else None
+              item = {"index":i,"file":str(path.relative_to(root)),"fdi":fdi,"source_topology_pass":False,
+                      "fdg_geometry_pass":False,"decoded_topology_pass":False,"frame_review_required":True}
+              report["results"].append(item)
+              try:
+                  m = SindreMesh(str(path))
+                  v,f = np.asarray(m.vertices),np.asarray(m.faces)
+                  item.update(vertices=len(v),faces=len(f),size_world_mm=np.ptp(v,axis=0).tolist())
+                  item["source_quality"] = converter.get_mesh_quality(v,f)
+                  item["source_topology_pass"] = True
+                  loops = m.get_boundary(return_points=True,max_boundary=False)
+                  if len(loops)!=1:
+                      raise ValueError("expected exactly one ordered open boundary")
+                  line = np.asarray(loops[0],dtype=np.float64)
+                  if line.ndim!=2 or line.shape[1]!=3 or len(line)<3:
+                      raise ValueError("invalid boundary")
+                  if np.linalg.norm(line[0]-line[-1])<1e-7:
+                      line=line[:-1]
+                  nxt=np.roll(line,-1,axis=0)
+                  lengths=np.linalg.norm(nxt-line,axis=1)
+                  keep=lengths>1e-8
+                  line,lengths=line[keep],lengths[keep]
+                  if len(line)<3 or lengths.sum()<1e-6:
+                      raise ValueError("degenerate boundary")
+                  arc=np.r_[0.,np.cumsum(lengths)]
+                  closed=np.vstack((line,line[0]))
+                  margin=np.stack([np.interp(np.linspace(0,arc[-1],128,endpoint=False),arc,closed[:,j]) for j in range(3)],axis=1)
+                  entries.append((item,v,f,margin))
+              except (ValueError,RuntimeError,TypeError,IndexError) as exc:
+                  if isinstance(exc,torch.cuda.OutOfMemoryError):
+                      raise
+                  item["source_error"]=str(exc)
+              save()
+          
+          mapped=Counter(x["fdi"] for x in report["results"] if x["fdi"] is not None)
+          report["missing_fdi"]=sorted(expected-set(mapped))
+          report["duplicate_fdi"]=sorted(k for k,n in mapped.items() if n>1)
+          report["mapping_pass"]=len(files)==28 and len(mapped)==28 and all(n==1 for n in mapped.values())
+          by_fdi={it["fdi"]:(it,v,f,line) for it,v,f,line in entries if it["fdi"] is not None and mapped[it["fdi"]]==1}
+          frames={}
+          # Use the complete template arch (not any validation crown) to estimate outward and crown axes.
+          # This is a diagnostic rigid frame; production frame alignment still requires manual verification.
+          for quadrants in ((1,2),(3,4)):
+              ids=[q*10+i for q in quadrants for i in range(1,8)]
+              if not all(i in by_fdi for i in ids):
+                  continue
+              centers={i:by_fdi[i][3].mean(0) for i in ids}
+              p=np.stack(list(centers.values()))
+              _,_,vh=np.linalg.svd(p-p.mean(0),full_matrices=False)
+              z=vh[-1]
+              crown=np.stack([by_fdi[i][1].mean(0)-centers[i] for i in ids])
+              if np.median(crown@z)<0:
+                  z=-z
+              for i in ids:
+                  q,n=divmod(i,10)
+                  a=(quadrants[1] if q==quadrants[0] else quadrants[0])*10+1 if n==1 else i-1
+                  b=i+1 if n<7 else i
+                  tangent=centers[b]-centers[a]
+                  tangent-=z*(tangent@z)
+                  if np.linalg.norm(tangent)<1e-6:
+                      continue
+                  tangent/=np.linalg.norm(tangent)
+                  y=np.cross(z,tangent)
+                  outward=centers[i]-p.mean(0)
+                  if y@outward<0:
+                      y=-y
+                  x=np.cross(y,z)
+                  frame=np.column_stack((x,y,z))
+                  if not np.allclose(frame.T@frame,np.eye(3),atol=1e-6) or np.linalg.det(frame)<.999:
+                      continue
+                  frames[i]=frame
+          
+          free,total=torch.cuda.mem_get_info()
+          budget=free-max(512*2**20,int(.05*total))
+          if budget<512*2**20:
+              raise RuntimeError("not enough free GPU memory for diagnostic")
+          torch.cuda.set_per_process_memory_fraction(budget/total)
+          report["gpu"]={"total_mib":total/2**20,"free_mib":free/2**20,"budget_mib":budget/2**20}
+          torch.cuda.reset_peak_memory_stats()
+          for item,v,f,margin in entries:
+              started=perf_counter()
+              fdi=item["fdi"]
+              stem=f"fdi_{fdi}" if fdi is not None and mapped[fdi]==1 else f"mesh_{item['index']:02d}"
+              try:
+                  origin=margin.mean(0)
+                  frame=frames.get(fdi)
+                  if frame is not None:
+                      item["frame_source"]="complete_template_arch_estimate"
+                  else:
+                      # Still measure representation quality in the original world orientation.
+                      frame=np.eye(3)
+                      item["frame_source"]="world_orientation_only"
+                  local=(v-origin)@frame
+                  line=(margin-origin)@frame
+                  item.update(crown_mean_z_mm=float(local[:,2].mean()),size_local_mm=np.ptp(local,axis=0).tolist(),
+                              frame=frame.tolist(),origin=origin.tolist())
+                  fdg=converter.get_fdg(local,f,line,cut_closed=False)
+                  with torch.no_grad():
+                      dv,df=converter.get_mesh(fdg)
+                  result=converter.get_roundtrip_geometry(local,f,line,dv,df)
+                  item.update(result,fdg_cells=len(fdg["coords"]),
+                              fdg_geometry_pass=all(result[k]<=lim for k,lim in report["limits_mm"].items()),
+                              decoded_topology_pass=bool(result["topology_pass"]))
+                  SindreMesh([local,f]).save(str(out/(stem+"_reference.ply")))
+                  SindreMesh([dv.cpu().numpy(),df.cpu().numpy()]).save(str(out/(stem+"_decoded.ply")))
+                  np.savez_compressed(out/(stem+"_fdg.npz"),**fdg)
+                  # Keep only local outputs; do not publish meshes or images as CI artifacts.
+              except (ValueError,RuntimeError,TypeError,IndexError) as exc:
+                  if isinstance(exc,torch.cuda.OutOfMemoryError):
+                      raise
+                  item["fdg_error"]=str(exc)
+              finally:
+                  item["seconds"]=round(perf_counter()-started,3)
+                  save()
+                  print(json.dumps({"event":"template_result",**{k:item.get(k) for k in
+                      ("fdi","index","source_topology_pass","frame_source","crown_mean_z_mm","fdg_cells",
+                       "surface_p95_mm","surface_sample_max_mm","margin_to_surface_max_mm","nonmanifold_edges",
+                       "fdg_geometry_pass","decoded_topology_pass","source_error","fdg_error","seconds")}},ensure_ascii=False),flush=True)
+          report.update(complete=True,source_pass=sum(i["source_topology_pass"] for i in report["results"]),
+                        fdg_geometry_pass=sum(i["fdg_geometry_pass"] for i in report["results"]),
+                        decoded_topology_pass=sum(i["decoded_topology_pass"] for i in report["results"]),
+                        provisional_frames=len(frames),peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20,
+                        peak_reserved_mib=torch.cuda.max_memory_reserved()/2**20)
+          save()
+          print(json.dumps({"event":"template_summary",**{k:report[k] for k in ("file_count","mapping_pass","missing_fdi","duplicate_fdi","source_pass","fdg_geometry_pass","decoded_topology_pass","provisional_frames","peak_allocated_mib","peak_reserved_mib")},"output":str(out)},ensure_ascii=False),flush=True)
+          if not files:
+              raise ValueError("no mesh files in template directory")
+          PY
+
+      - name: Diagnose FDG topology and resolution (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.fdg_diagnosis == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_PYTHON" -u - <<'PY'
+          import json, os
+          from pathlib import Path
+          from time import perf_counter
+          import numpy as np
+          import torch
+          from scipy.spatial import cKDTree
+          from scipy.sparse import coo_matrix
+          from scipy.sparse.csgraph import connected_components
+          from sindre.utils3d.sindremesh import SindreMesh
+          from src.utils import CrownFDG, FDGConfig
+          
+          base=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs/46363372154-1/template_validation"
+          out=Path(os.environ["TF_RESULTS"])/"fdg_diagnosis"
+          out.mkdir(parents=True,exist_ok=False)
+          prior=json.loads((base/"report.json").read_text())
+          report={"source_run":46363372154,"results":[],"source_failures":[{"fdi":i["fdi"],"error":i.get("source_error")} for i in prior["results"] if not i["source_topology_pass"]],"complete":False}
+          def save():
+              (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+          print(json.dumps({"event":"source_failures","rows":report["source_failures"]},ensure_ascii=False),flush=True)
+          free,total=torch.cuda.mem_get_info()
+          budget=free-max(512*2**20,int(.05*total))
+          if budget<512*2**20: raise RuntimeError("insufficient free GPU memory")
+          torch.cuda.set_per_process_memory_fraction(budget/total)
+          report["gpu"]={"free_mib":free/2**20,"total_mib":total/2**20,"budget_mib":budget/2**20}
+          
+          def topology(v,f,line):
+              e=np.concatenate((f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]))
+              u,inv,n=np.unique(np.sort(e,axis=1),axis=0,return_inverse=True,return_counts=True)
+              bal=np.bincount(inv,weights=np.where(e[:,0]<e[:,1],1.,-1.))
+              b=u[n==1]
+              ids,degree=np.unique(b.ravel(),return_counts=True)
+              graph=coo_matrix((np.ones(len(b)),(b[:,0],b[:,1])),shape=(len(v),len(v))).tocsr()
+              _,lab=connected_components(graph,directed=False)
+              # Distance to a densely sampled *true* margin; sample spacing <= .01 mm.
+              a=line; d=np.roll(line,-1,axis=0)-a
+              dense=np.concatenate([p+np.arange(max(1,int(np.ceil(np.linalg.norm(q)/.01))))[:,None]/max(1,int(np.ceil(np.linalg.norm(q)/.01)))*q for p,q in zip(a,d)])
+              tree=cKDTree(dense)
+              dist=tree.query(np.concatenate((v[b[:,0]],v[b[:,1]],v[b].mean(1))))[0].reshape(3,-1).max(0) if len(b) else np.empty(0)
+              tri=v[f]
+              return {"nonmanifold_edges":int((n>2).sum()),"inconsistent_winding_edges":int(((n==2)&(bal!=0)).sum()),
+                      "boundary_edges":len(b),"boundary_components":len(np.unique(lab[ids])),
+                      "branch_boundary_vertices":int((degree!=2).sum()),"off_margin_edges_0_3mm":int((dist>.3).sum()),
+                      "off_margin_length_mm":float(np.linalg.norm(v[b[:,0]]-v[b[:,1]],axis=1)[dist>.3].sum()),
+                      "duplicate_faces":len(f)-len(np.unique(np.sort(f,axis=1),axis=0)),
+                      "degenerate_faces":int((np.linalg.norm(np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]),axis=1)<=1e-10).sum())}
+          
+          def metrics(conv,refv,reff,line,v,f):
+              row=topology(v,f,line)
+              try:
+                  row["quality"]=conv.get_mesh_quality(v,f)
+                  row["strict_topology"]=True
+              except (ValueError,RuntimeError) as exc:
+                  row.update(strict_topology=False,quality_error=str(exc))
+              try:
+                  row.update(conv.get_roundtrip_geometry(refv,reff,line,torch.as_tensor(v,device="cuda").float(),torch.as_tensor(f,device="cuda").long()))
+              except (ValueError,RuntimeError) as exc:
+                  if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                  row["distance_error"]=str(exc)
+              return row
+          
+          def emit(row):
+              report["results"].append(row)
+              save()
+              print(json.dumps(row,ensure_ascii=False,allow_nan=False),flush=True)
+          
+          def preserve(v,f,rv,rf):
+              # Compare repair to the raw decoded surface, not just to GT; no large smoothing accepted.
+              vals=[]
+              for tv,tf,sv,sf in ((v,f,rv,rf),(rv,rf,v,f)):
+                  target=SindreMesh([tv,tf])
+                  a=np.linspace(0,len(sv)-1,min(2048,len(sv)),dtype=int)
+                  b=np.linspace(0,len(sf)-1,min(2048,len(sf)),dtype=int)
+                  _,dist=target.get_closest_point(np.concatenate((sv[a],sv[sf[b]].mean(1))),method="meshlib",return_distance=True)
+                  vals.append(float(np.max(dist)))
+              return max(vals)
+          
+          def repair_candidates(v,f):
+              import trimesh
+              # Normal orientation only: vertices unchanged.
+              tm=trimesh.Trimesh(vertices=v.copy(),faces=f.copy(),process=False)
+              trimesh.repair.fix_normals(tm,multibody=True)
+              yield "winding_only",np.asarray(tm.vertices),np.asarray(tm.faces)
+              # CuMesh separates nonmanifold edges; does not fill the real cervical opening.
+              from cumesh import CuMesh
+              cm=CuMesh()
+              cm.init(torch.as_tensor(v,device="cuda").float().contiguous(),torch.as_tensor(f,device="cuda").int().contiguous())
+              cm.repair_non_manifold_edges()
+              cv,cf=cm.read()
+              cv,cf=cv.cpu().numpy(),cf.cpu().numpy()
+              tm=trimesh.Trimesh(vertices=cv,faces=cf,process=False)
+              trimesh.repair.fix_normals(tm,multibody=True)
+              yield "cumesh_split_winding",np.asarray(tm.vertices),np.asarray(tm.faces)
+              for method in ("basic","auto"):
+                  try:
+                      m=SindreMesh([v.copy(),f.copy()]).fix_mesh(method=method)
+                      yield "sindre_"+method,np.asarray(m.vertices),np.asarray(m.faces)
+                  except (ValueError,RuntimeError,ImportError) as exc:
+                      yield "sindre_"+method,None,str(exc)
+          
+          selected={16,36,42,46}
+          for item in prior["results"]:
+              fdi=item["fdi"]
+              if not item["fdg_geometry_pass"]: continue
+              stem=f"fdi_{fdi}"
+              m=SindreMesh(str(base/(stem+"_reference.ply")))
+              refv,reff=np.asarray(m.vertices),np.asarray(m.faces)
+              with np.load(base/(stem+"_fdg.npz"),allow_pickle=False) as z: cached={k:z[k] for k in z.files}
+              line=cached["margin_line_mm"]
+              for res in ((128,256,512) if fdi in selected else (128,)):
+                  t=perf_counter()
+                  row={"event":"raw_decode","fdi":fdi,"resolution":res}
+                  conv=CrownFDG(FDGConfig(resolution=res))
+                  try:
+                      # Same source frame, same input mesh; change only resolution.
+                      fdg=cached if res==128 else conv.get_fdg(refv,reff,line,cut_closed=False)
+                      with torch.no_grad(): dv,df=conv.get_mesh(fdg)
+                      v,f=dv.cpu().numpy(),df.cpu().numpy()
+                      row.update(metrics(conv,refv,reff,line,v,f),cells=len(fdg["coords"]),faces=len(f),
+                                 voxel_mm=float(fdg["scale_mm"])/res,seconds=round(perf_counter()-t,3))
+                      SindreMesh([v,f]).save(str(out/f"{stem}_{res}_raw.ply"))
+                      emit(row)
+                      if res==128 and fdi in selected:
+                          try:
+                              for name,rv,rf in repair_candidates(v,f):
+                                  rr={"event":"repair","fdi":fdi,"resolution":res,"method":name}
+                                  try:
+                                      if rv is None: raise ValueError(rf)
+                                      rr.update(metrics(conv,refv,reff,line,rv,rf))
+                                      rr["repair_to_raw_sample_max_mm"]=preserve(v,f,rv,rf)
+                                      rr["accepted"]=bool(rr["strict_topology"] and rr.get("off_margin_edges_0_3mm")==0 and rr["repair_to_raw_sample_max_mm"]<=.05 and rr.get("surface_p95_mm",1)<=.15 and rr.get("margin_to_surface_max_mm",1)<=.25)
+                                      SindreMesh([rv,rf]).save(str(out/f"{stem}_{res}_{name}.ply"))
+                                  except Exception as exc:
+                                      if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                                      rr["error"]=str(exc)
+                                  emit(rr)
+                          except Exception as exc:
+                              if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                              emit({"event":"repair_error","fdi":fdi,"error":str(exc)})
+                  except Exception as exc:
+                      if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                      row["error"]=str(exc)
+                      emit(row)
+                  torch.cuda.empty_cache()
+          report["complete"]=True
+          report["peak_allocated_mib"]=torch.cuda.max_memory_allocated()/2**20
+          report["peak_reserved_mib"]=torch.cuda.max_memory_reserved()/2**20
+          save()
+          print(json.dumps({"event":"diagnosis_summary","raw_cases":sum(i["event"]=="raw_decode" for i in report["results"]),"raw_topology_pass":sum(i["event"]=="raw_decode" and i.get("strict_topology",False) for i in report["results"]),"accepted_repairs":sum(i.get("accepted",False) for i in report["results"]),"output":str(out),"peak_allocated_mib":report["peak_allocated_mib"]},ensure_ascii=False),flush=True)
+          PY
+
+      - name: Prepare isolated mesh repair dependencies
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.mesh_repair == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Dedicated local venv: keep the existing training environment untouched.
+          repair_env="$TF_PROJECT/outputs/regression/dependencies/mesh-repair-py312-v1"
+          mkdir -p "$(dirname "$repair_env")"
+          if [[ ! -x "$repair_env/bin/python" ]]; then
+            if command -v uv >/dev/null; then
+              uv venv --python "$TF_PYTHON" "$repair_env"
+            else
+              "$TF_PYTHON" -m venv "$repair_env"
+            fi
+          fi
+          base_site="$("$TF_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          repair_site="$("$repair_env/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          printf '%s\n' "$base_site" > "$repair_site/toothforge-base.pth"
+          "$TF_PYTHON" -c 'import numpy,scipy; print("numpy=="+numpy.__version__); print("scipy=="+scipy.__version__)' > "$TF_RESULTS/repair_constraints.txt"
+          if ! "$repair_env/bin/python" -c 'import open3d,pymeshlab; assert hasattr(pymeshlab,"MeshSet")' >"$TF_RESULTS/repair_import.log" 2>&1; then
+            if command -v uv >/dev/null; then
+              uv pip install --python "$repair_env/bin/python" --constraint "$TF_RESULTS/repair_constraints.txt" --only-binary=:all: open3d-cpu pymeshlab >"$TF_RESULTS/repair_install.log" 2>&1 || tail -n 30 "$TF_RESULTS/repair_install.log"
+            else
+              "$repair_env/bin/python" -m pip install --constraint "$TF_RESULTS/repair_constraints.txt" --only-binary=:all: open3d-cpu pymeshlab >"$TF_RESULTS/repair_install.log" 2>&1 || tail -n 30 "$TF_RESULTS/repair_install.log"
+            fi
+          fi
+          "$repair_env/bin/python" - <<'PY'
+          import importlib, json
+          import torch, numpy, scipy
+          from src.fix_mesh import CrownMeshRepair
+          result={}
+          for name in ("open3d","pymeshlab","cubvh","diso"):
+              try:
+                  mod=importlib.import_module(name)
+                  if name=="pymeshlab":
+                      ms=mod.MeshSet()
+                      available=set(mod.filter_list())
+                      needed={"meshing_repair_non_manifold_edges","meshing_repair_non_manifold_vertices"}
+                      if not needed.issubset(available):
+                          raise RuntimeError("required mesh repair plugins missing")
+                  result[name]={"ok":True,"version":str(getattr(mod,"__version__","unknown"))}
+              except Exception as exc:
+                  result[name]={"ok":False,"error":str(exc)}
+          print(json.dumps({"event":"repair_dependency_preflight","packages":result,"torch":torch.__version__,"numpy":numpy.__version__,"scipy":scipy.__version__,"cuda":torch.cuda.is_available()}),flush=True)
+          assert torch.cuda.is_available()
+          PY
+          echo "TF_REPAIR_PYTHON=$repair_env/bin/python" >> "$GITHUB_ENV"
+      - name: Verify standalone crown mesh repair (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.mesh_repair == 'true' && steps.setup.outputs.isotropic_test != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_REPAIR_PYTHON" -m py_compile src/fix_mesh.py
+          "$TF_REPAIR_PYTHON" -u - <<'PY'
+          import os,json
+          from pathlib import Path
+          from time import perf_counter
+          import numpy as np
+          import torch
+          from sindre.utils3d.sindremesh import SindreMesh
+          from src.fix_mesh import CrownMeshRepair
+          from src.utils import CrownFDG,FDGConfig
+          
+          base=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs/46363372154-1/template_validation"
+          raw=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs/46364603977-1/fdg_diagnosis"
+          out=Path(os.environ["TF_RESULTS"])/"mesh_repair"
+          out.mkdir(parents=True,exist_ok=False)
+          free,total=torch.cuda.mem_get_info()
+          budget=free-max(512*2**20,int(.05*total))
+          if budget<512*2**20: raise RuntimeError("insufficient free GPU memory")
+          torch.cuda.set_per_process_memory_fraction(budget/total)
+          report={"results":[],"complete":False}
+          conv=CrownFDG(FDGConfig(resolution=128))
+          def save():
+              (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+          items=json.loads((base/"report.json").read_text())["results"]
+          order={16:0,36:1,42:2,46:3}
+          for item in sorted(items,key=lambda i:order.get(i["fdi"],4)):
+              if not item["fdg_geometry_pass"]: continue
+              fdi=item["fdi"]
+              stem=f"fdi_{fdi}"
+              row={"event":"repair_result","fdi":fdi,"passed":False}
+              t=perf_counter()
+              repair=CrownMeshRepair()
+              try:
+                  m=SindreMesh(str(raw/(stem+"_128_raw.ply")))
+                  ref=SindreMesh(str(base/(stem+"_reference.ply")))
+                  with np.load(base/(stem+"_fdg.npz"),allow_pickle=False) as z: margin=z["margin_line_mm"]
+                  v,f,detail=repair.fix(m.vertices,m.faces,margin)
+                  quality=conv.get_roundtrip_geometry(ref.vertices,ref.faces,margin,torch.as_tensor(v,device="cuda").float(),torch.as_tensor(f,device="cuda").long())
+                  row.update(detail,**quality)
+                  row["geometry_eligible"]=bool(quality["topology_pass"] and quality["surface_p95_mm"]<=.15 and quality["margin_to_surface_max_mm"]<=.25)
+                  row["passed"]=bool(row["geometry_eligible"] and not detail.get("review_only",False))
+                  if row["passed"]:
+                      SindreMesh([v,f]).save(str(out/(stem+"_fixed.ply")))
+                  elif row["geometry_eligible"] and detail.get("review_only",False):
+                      SindreMesh([v,f]).save(str(out/(stem+"_review.ply")))
+              except (ValueError,RuntimeError,ImportError) as exc:
+                  if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                  row.update(error=str(exc),attempts=repair.attempts)
+              row["seconds"]=round(perf_counter()-t,3)
+              report["results"].append(row)
+              save()
+              print(json.dumps({k:v for k,v in row.items() if k!="attempts"},ensure_ascii=False,allow_nan=False),flush=True)
+              print(json.dumps({"event":"repair_methods","fdi":fdi,"attempts":row.get("attempts",[])},ensure_ascii=False,allow_nan=False),flush=True)
+          report.update(complete=True,passed=sum(x["passed"] for x in report["results"]),tested=len(report["results"]),review_only=sum(bool(x.get("geometry_eligible") and x.get("review_only")) for x in report["results"]))
+          save()
+          print(json.dumps({"event":"repair_summary","passed":report["passed"],"tested":report["tested"],"review_only":report["review_only"],"output":str(out)},ensure_ascii=False),flush=True)
+          PY
+
+      - name: Compare isotropic input sampling at fixed FDG resolution (local only)
+        if: steps.setup.outcome == 'success' && steps.setup.outputs.isotropic_test == 'true' && steps.setup.outputs.mesh_repair == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$TF_REPAIR_PYTHON" -u - <<'PY'
+          import os,json
+          from pathlib import Path
+          from time import perf_counter
+          import numpy as np
+          import torch
+          from scipy.spatial import cKDTree
+          from scipy.sparse import coo_matrix
+          from scipy.sparse.csgraph import connected_components
+          from sindre.utils3d.sindremesh import SindreMesh
+          from src.fix_mesh import CrownMeshRepair
+          from src.utils import CrownFDG, FDGConfig
+          
+          base=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs/46363372154-1/template_validation"
+          out=Path(os.environ["TF_RESULTS"])/"isotropic_test"
+          out.mkdir(parents=True,exist_ok=False)
+          conv=CrownFDG(FDGConfig(resolution=128))
+          ref=SindreMesh(str(base/"fdi_36_reference.ply"))
+          v0,f0=np.asarray(ref.vertices),np.asarray(ref.faces)
+          with np.load(base/"fdi_36_fdg.npz",allow_pickle=False) as z:
+              margin=z["margin_line_mm"]
+          report={"fdi":36,"resolution":128,"method":"sindre_meshlib","results":[],"complete":False}
+          free,total=torch.cuda.mem_get_info()
+          budget=free-max(512*2**20,int(.05*total))
+          if budget<512*2**20: raise RuntimeError("insufficient free GPU memory")
+          torch.cuda.set_per_process_memory_fraction(budget/total)
+          def save():
+              (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+          def topology(v,f):
+              e=np.concatenate((f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]))
+              u,inv,n=np.unique(np.sort(e,axis=1),axis=0,return_inverse=True,return_counts=True)
+              bal=np.bincount(inv,weights=np.where(e[:,0]<e[:,1],1.,-1.))
+              b=u[n==1]
+              g=coo_matrix((np.ones(len(b)),(b[:,0],b[:,1])),shape=(len(v),len(v))).tocsr()
+              _,lab=connected_components(g,directed=False)
+              tree=cKDTree(CrownMeshRepair._dense(margin))
+              dist=tree.query(np.concatenate((v[b[:,0]],v[b[:,1]],v[b].mean(1))))[0].reshape(3,-1).max(0) if len(b) else np.empty(0)
+              edge_lengths=np.linalg.norm(v[u[:,0]]-v[u[:,1]],axis=1)
+              return {"vertices":len(v),"faces":len(f),"nonmanifold":int((n>2).sum()),
+                      "winding":int(((n==2)&(bal!=0)).sum()),"boundary_edges":len(b),
+                      "boundary_components":len(np.unique(lab[np.unique(b)])),
+                      "off_margin_edges":int((dist>.3).sum()),
+                      "edge_p10_mm":float(np.quantile(edge_lengths,.1)),
+                      "edge_median_mm":float(np.median(edge_lengths)),
+                      "edge_p90_mm":float(np.quantile(edge_lengths,.9)),
+                      "edge_cv":float(np.std(edge_lengths)/np.mean(edge_lengths))}
+          def emit(row):
+              report["results"].append(row);save()
+              print(json.dumps(row,ensure_ascii=False,allow_nan=False),flush=True)
+          def geometry(v,f):
+              return conv.get_roundtrip_geometry(v0,f0,margin,torch.as_tensor(v,device="cuda").float(),torch.as_tensor(f,device="cuda").long())
+          for edge in (None,.05,.10,.15,.20,.30):
+              stem="original" if edge is None else f"edge_{edge:.2f}"
+              row={"event":"isotropic_result","target_edge_mm":edge,"name":stem,"accepted":False}
+              started=perf_counter()
+              repair=CrownMeshRepair()
+              try:
+                  m=SindreMesh([v0.copy(),f0.copy()])
+                  if edge is not None:
+                      m.simplify_isotropic(method="meshlib",target_edge_length=edge,iterations=5)
+                  v,f=np.asarray(m.vertices),np.asarray(m.faces)
+                  row["source"]=topology(v,f)
+                  row["source_shape_change_mm"]=repair._surface_distance(v0,f0,v,f)
+                  try:
+                      q=repair._validate(v,f,v0,f0,margin)
+                      row["source_pass"]=True
+                      row["source_margin_mm"]=q["margin_max_mm"]
+                  except (ValueError,RuntimeError) as exc:
+                      row["source_pass"]=False;row["source_error"]=str(exc)
+                  SindreMesh([v,f]).save(str(out/(stem+"_input.ply")))
+                  fdg=conv.get_fdg(v,f,margin,cut_closed=False)
+                  with torch.no_grad(): dv,df=conv.get_mesh(fdg)
+                  rv,rf=dv.cpu().numpy(),df.cpu().numpy()
+                  row["fdg_cells"]=len(fdg["coords"])
+                  row["decoded"]=topology(rv,rf)
+                  row["decoded_geometry"]=geometry(rv,rf)
+                  SindreMesh([rv,rf]).save(str(out/(stem+"_decoded.ply")))
+                  try:
+                      fv,ff,detail=repair.fix(rv,rf,margin)
+                      row["repair"]={k:x for k,x in detail.items() if k!="attempts"}
+                      row["fixed_geometry"]=geometry(fv,ff)
+                      row["fixed_topology"]=topology(fv,ff)
+                      g=row["fixed_geometry"]
+                      row["accepted"]=bool(row["source_pass"] and not detail.get("review_only",False) and g["topology_pass"] and g["surface_p95_mm"]<=.15 and g["margin_to_surface_max_mm"]<=.25)
+                      suffix="_fixed.ply" if row["accepted"] else "_review.ply"
+                      SindreMesh([fv,ff]).save(str(out/(stem+suffix)))
+                  except (ValueError,RuntimeError,ImportError) as exc:
+                      if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                      row["repair_error"]=str(exc)
+                  row["attempts"]=repair.attempts
+              except Exception as exc:
+                  if isinstance(exc,torch.cuda.OutOfMemoryError): raise
+                  row["error"]=str(exc)
+              row["seconds"]=round(perf_counter()-started,3)
+              emit(row)
+              torch.cuda.empty_cache()
+          report.update(complete=True,tested=len(report["results"]),accepted=sum(x["accepted"] for x in report["results"]))
+          save()
+          print(json.dumps({"event":"isotropic_summary","tested":report["tested"],"accepted":report["accepted"],"output":str(out)},ensure_ascii=False),flush=True)
           PY
