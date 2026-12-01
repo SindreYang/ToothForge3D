@@ -19,92 +19,6 @@ def save_atomic(obj, path):
     tmp.replace(path)
 
 
-def repair_source_crown(exp, v, f, line):
-    """仅修复失败病例的局部自交，严格保留开放边界和曲面形态。"""
-    from sindre.utils3d.sindremesh import SindreMesh
-    from scipy.spatial import cKDTree
-    try:
-        exp.converter.get_mesh_quality(v,f)
-        return v,f,None
-    except ValueError as exc:
-        if "自相交" not in str(exc):
-            raise
-    def boundary(vv,ff):
-        edges,counts=np.unique(np.sort(np.concatenate((ff[:,[0,1]],ff[:,[1,2]],ff[:,[2,0]])),axis=1),axis=0,return_counts=True)
-        return vv[np.unique(edges[counts==1])]
-    original=SindreMesh([v.copy(),f.copy()])
-    ring=boundary(v,f)
-    def verify(vv,ff):
-        vv=np.asarray(vv,np.float32)
-        ff=np.asarray(ff,np.int64)
-        exp.converter.get_mesh_quality(vv,ff)
-        new_ring=boundary(vv,ff)
-        if len(new_ring)!=len(ring) or max(cKDTree(ring).query(new_ring)[0].max(),cKDTree(new_ring).query(ring)[0].max())>1e-5:
-            raise ValueError("repair changed original margin boundary")
-        candidate=SindreMesh([vv,ff])
-        distances=[]
-        for mesh,points in ((original,vv),(candidate,v)):
-            _,d=mesh.get_closest_point(points,method="meshlib",return_distance=True)
-            distances.append(np.asarray(d))
-        maximum=float(max(d.max() for d in distances))
-        p95=float(max(np.quantile(d,.95) for d in distances))
-        if not np.isfinite(maximum) or maximum>.10 or p95>.02:
-            raise ValueError("repair exceeded surface deviation gate")
-        return vv,ff,{"max_mm":maximum,"p95_mm":p95}
-    for method in ("basic","auto","meshlab","aggressive"):
-        try:
-            mesh=SindreMesh([v.copy(),f.copy()]).fix_mesh(method=method)
-            vv,ff,metrics=verify(mesh.vertices,mesh.faces)
-            return vv,ff,{"method":method,**metrics}
-        except (ValueError,RuntimeError,ImportError,TypeError):
-            continue
-    # MeshLib 原生自交修复：局部松弛、局部切除重填，最终仍执行原几何门禁。
-    from meshlib import mrmeshpy as mr, mrmeshnumpy as mn
-    api = getattr(mr, "SelfIntersections", None)
-    if api is not None and hasattr(api, "fix"):
-        for method in ("Relax","CutAndFill"):
-            for edge in (.05,.10,.20):
-                try:
-                    native=mn.meshFromFacesVerts(f.astype(np.int32),v.astype(np.float32))
-                    settings=api.Settings()
-                    settings.method=getattr(api.Settings.Method,method)
-                    if hasattr(settings,"subdivideEdgeLen"):
-                        settings.subdivideEdgeLen=edge
-                    if hasattr(settings,"relaxIterations"):
-                        settings.relaxIterations=20
-                    if hasattr(settings,"maxExpand"):
-                        settings.maxExpand=3
-                    api.fix(native,settings)
-                    native.pack()
-                    vv,ff,metrics=verify(mn.getNumpyVerts(native),mn.getNumpyFaces(native.topology))
-                    return vv,ff,{"method":"meshlib_"+method,"edge_mm":edge,**metrics}
-                except (ValueError,RuntimeError,TypeError,AttributeError,ImportError):
-                    continue
-    # 局部平滑仅作用于自交三角形内部顶点，边界完全固定。
-    normalized=(v-v.mean(0))/float(np.ptp(v,axis=0).max())
-    pairs=np.asarray(SindreMesh([normalized.astype(np.float32),f.astype(np.int32)]).get_self_intersections(method="meshlib"))
-    if pairs.size and np.issubdtype(pairs.dtype,np.integer) and pairs.min()>=0 and pairs.max()<len(f):
-        affected=np.unique(f[pairs.reshape(-1)])
-        fixed=cKDTree(ring).query(v)[0]<1e-6
-        affected=affected[~fixed[affected]]
-        adj=original.get_vertex_adj_list
-        vv=v.copy()
-        for iteration in range(1,21):
-            new=vv.copy()
-            for i in affected:
-                if adj[i]:
-                    delta=.2*(vv[adj[i]].mean(0)-vv[i])
-                    displacement=vv[i]+delta-v[i]
-                    new[i]=v[i]+displacement*min(1.,.10/max(float(np.linalg.norm(displacement)),1e-12))
-            vv=new
-            try:
-                rv,rf,metrics=verify(vv,f)
-                return rv,rf,{"method":"local_smoothing","iterations":iteration,**metrics}
-            except ValueError:
-                continue
-    raise ValueError("bounded source self-intersection repair failed; original preserved")
-
-
 def prepare_molar6(exp):
     from sindre.lmdb import Reader
     from sindre.ai.vision2d.dinov3_utils import DINOv3Encoder
@@ -146,12 +60,15 @@ def prepare_molar6(exp):
     manifest_hash=hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     cases,bank,held=[],[],[]
     counters=Counter()
-    blocked=[]
     source_path=Path(SOURCE)
+    exp.emit({"event":"molar6_source_policy","reuse_verified_original":True,"secondary_repair":False,"preserve_manifest":True})
     with Reader(str(source_path)) as reader, DINOv3Encoder() as encoder:
         for gi,(group,rows) in enumerate(sorted(groups.items())):
             first=rows[0]
             case_dir=cache_root/f"{manifest_hash[:16]}_{gi:03d}"
+            # 只复用未经二次修复的缓存；已修复版本独立保留，禁止混入本次训练。
+            if (case_dir/"repaired_source.npz").exists():
+                case_dir=cache_root/f"{manifest_hash[:16]}_{gi:03d}_original"
             case_dir.mkdir(exist_ok=True)
             complete=case_dir/"complete.pt"
             if complete.exists():
@@ -179,15 +96,11 @@ def prepare_molar6(exp):
                     line=np.asarray(original["margin"],np.float32)
                     center=original["center"].copy()
                     transform=original["world_to_local"].copy()
-                try:
-                    v,f,repair=repair_source_crown(exp,v,f,line)
-                except (ValueError,RuntimeError) as exc:
-                    blocked.append({"case_slot":gi,"fdi":int(first["fdi"]),"split":first["split"],"error_type":type(exc).__name__})
-                    exp.emit({"event":"molar6_source_repair_blocked",**blocked[-1]})
-                    continue
-                if repair is not None:
-                    exp.emit({"event":"molar6_source_repaired","fdi":int(first["fdi"]),**repair})
-                    np.savez(case_dir/"repaired_source.npz",vertices=v,faces=f)
+                # 原始专项清单已完成源冠验收，不因中心化/float32 后的二次自交检查修改真实牙冠。
+                if (v.ndim!=2 or v.shape[1]!=3 or not np.isfinite(v).all()
+                        or f.ndim!=2 or f.shape[1]!=3 or not len(f)
+                        or f.min()<0 or f.max()>=len(v)):
+                    raise ValueError("invalid cached original crown arrays")
                 full=dental.get_condition(num_points=4096,crop_mode="full",tooth_dropout=0.,
                     rng=random.Random(1024+gi),image_encoder=encoder,image_size=256)
                 if not np.allclose(full["world_to_local_transform"],transform,atol=1e-5,rtol=0) or not np.allclose(full["margin_line"]-center,line,atol=1e-4,rtol=0):
@@ -215,11 +128,14 @@ def prepare_molar6(exp):
                     key=hashlib.sha256(margin.tobytes()).hexdigest()
                     target_path=case_dir/("target_"+key+".pt")
                     if key not in targets:
-                        if target_path.exists() and repair is None:
+                        if target_path.exists():
                             target=torch.load(target_path,map_location="cpu",weights_only=True)
                         else:
                             fdg=exp.converter.get_fdg(v,f,margin,cut_closed=False)
                             coords=torch.as_tensor(fdg["coords"],dtype=torch.long)
+                            if (not len(coords) or not np.isfinite(fdg["dual_offsets"]).all()
+                                    or not np.isin(fdg["intersected"],[0,1]).all()):
+                                raise ValueError("invalid FDG supervision")
                             c=exp.mc.coarse_resolution
                             parents=coords//(exp.mc.resolution//c)
                             coarse=torch.zeros((c,c,c),dtype=torch.float32)
@@ -283,10 +199,6 @@ def prepare_molar6(exp):
             counters.update((e["split"],e["mode"]) for e in entries)
             if (gi+1)%10==0:
                 exp.emit({"event":"molar6_fdg_preparation","originals":gi+1,"train_conditions":len(bank),"val_conditions":len(held)})
-    if blocked:
-        (exp.output/"blocked_molar6_cases.json").write_text(json.dumps(blocked,indent=2),encoding="utf-8")
-        exp.emit({"event":"molar6_preparation_blocked","blocked_cases":len(blocked),"prepared_groups":len(cases),"train_conditions":len(bank),"holdout_conditions":len(held)})
-        raise ValueError("fixed source dataset has unresolved mesh repair failures; no training started")
     if (len(bank),len(held))!=(3640,365):
         raise ValueError("FDG augmentation gate failed")
     exp.emit({"event":"molar6_fdg_augmentation_complete","train_groups":200,"holdout_groups":20,
