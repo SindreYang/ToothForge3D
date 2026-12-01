@@ -358,7 +358,7 @@ jobs:
         run: |
           set -euo pipefail
           bash .github/scripts/prepare_ptv3_wheels.sh
-          "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py
+          "$TF_PYTHON" -m pytest -q --tb=short tests/test_train_fdg.py tests/test_fdg_model.py tests/test_mcdg.py
           # 只使用已验收的本地数据；不运行数据预处理，不上传病例和权重。
           export TF_CHECKPOINT_DIR="$TF_PROJECT/outputs/training/fdg-b1-$GITHUB_RUN_ID"
           mkdir -p "$TF_CHECKPOINT_DIR"
