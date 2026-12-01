@@ -246,6 +246,18 @@ class MCDGConditionEncoder(nn.Module):
                 raise ValueError("jaw_present 必须是 [B]")
             present = jaw_present.bool()
             if present.any():
+                if jaw_points.shape[1] < 1 or not torch.isfinite(jaw_points[present]).all():
+                    raise ValueError("有效牙弓点云必须非空且数值有限")
+                # PTv3 的网格为归一化坐标 0.01（0.1mm）。
+                # 极端残缺输入重复采样后可能只剩一个体素，Hilbert depth=0 会报错。
+                # 此时邻牙信息不足，沿用原有缺失邻牙掩码；不改动真实坐标或监督。
+                xyz = jaw_points[present, :, :3] / 10.0
+                grid = torch.div(xyz - xyz.amin(dim=1, keepdim=True), 0.01, rounding_mode="trunc")
+                valid_context = grid.amax(dim=(1,2)) >= 1
+                effective_present = present.clone()
+                effective_present[present] = valid_context
+                present = effective_present
+            if present.any():
                 if self.point_encoder is None:
                     raise ValueError("有实际牙弓时必须传入 SindrePy PTv3 point_encoder")
                 if jaw_points.shape[1] < 1 or not torch.isfinite(jaw_points[present]).all():
