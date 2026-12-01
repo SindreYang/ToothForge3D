@@ -146,3 +146,17 @@ def test_production_model_unknown_size_end_to_end():
             assert torch.allclose(a[field], c[field], atol=1e-6, rtol=1e-6)
         result = model.predict(absent)
         assert len(result) == 2
+
+
+def test_single_voxel_jaw_context_is_masked_without_losing_other_batch_items():
+    model = get_model(FakePointEncoder()).eval()
+    points = torch.randn(2, 9, 6)
+    points[0, :, :3] = torch.tensor([1., 2., 3.])
+    inputs = get_inputs()
+    inputs["view_mask"] = torch.zeros(2, 3, dtype=torch.bool)
+    result = model(**inputs, jaw_points=points,
+                   jaw_labels=torch.full((2,9),17,dtype=torch.long),
+                   jaw_present=torch.ones(2,dtype=torch.bool))
+    assert not result["mask"][0,-4:].any()
+    assert result["mask"][1,-4:].all()
+    assert torch.isfinite(result["global_condition"]).all()
