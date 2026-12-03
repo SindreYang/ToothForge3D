@@ -1,5 +1,6 @@
 """Isolate FDG encode/decode, coordinates, offsets and intersection flags; no training."""
 import hashlib
+from dataclasses import replace
 import json
 import os
 import shutil
@@ -181,7 +182,7 @@ def main():
                     for c,f in ((.3,.5),(.7,.5),(.5,.3),(.5,.7),(.3,.3)):
                         key = f"c{c}_f{f}"
                         try:
-                            model.config.structure_threshold, model.config.fine_threshold = c,f
+                            model.config = replace(exp.mc, structure_threshold=c, fine_threshold=f)
                             pp = model.predict(exp.condition)[0]
                             if not pp["valid"]:
                                 sweeps[key] = {"exported":False,"error":"no cells"}
@@ -195,7 +196,7 @@ def main():
                                 raise
                             sweeps[key] = {"exported":False,"error":str(exc)}
                         finally:
-                            model.config.structure_threshold, model.config.fine_threshold = .5,.5
+                            model.config = exp.mc
                     for threshold in (.3,.7):
                         # Shift logits so existing decoder's 0.5 cutoff implements requested flag cutoff.
                         if pred["valid"]:
