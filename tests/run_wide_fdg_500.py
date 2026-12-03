@@ -596,6 +596,10 @@ if __name__=="__main__":
     if os.environ.get("GITHUB_ACTIONS") == "true":
         import subprocess
         message = subprocess.check_output(["git", "log", "-1", "--format=%B"], text=True)
+        if "[prepare-canonical-augmentations]" in message.splitlines():
+            from tests.prepare_canonical_augmentations import main
+            main()
+            raise SystemExit(0)
         if "[train-canonical-full-originals]" in message.splitlines():
             from tests.train_canonical_full_originals import main
             main()
