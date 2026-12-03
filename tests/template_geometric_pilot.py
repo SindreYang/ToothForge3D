@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from scipy.sparse import coo_matrix, diags
 from scipy.sparse.linalg import spsolve
+from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 from sindre.utils3d.sindremesh import SindreMesh
 from src.utils import CrownFDG, FDGConfig
@@ -180,6 +181,79 @@ def scan_score(v,margin,geometry,meta):
         score+=.15*max(0.,contact-.6)
     return float(score),details
 
+def adapt_body(v,f,b,edges,margin,geometry,meta):
+    """Bounded, margin-preserving height and tilt search using observed anatomy only."""
+    v=np.asarray(v,dtype=np.float64)
+    z=np.asarray(meta["target_normal"],dtype=np.float64)
+    center=margin.mean(0)
+    q=v-center;h=q@z
+    height=float(np.quantile(h,.98))
+    prep=geometry["prep"]
+    min_height=float(np.quantile((prep-center)@z,.95)+.55) if len(prep)>=20 else 3.
+    neighbor_heights=[]
+    trees={}
+    for tooth,p in geometry["neighbors"].items():
+        if len(p)<20:continue
+        ph=(p-center)@z
+        neighbor_heights.append(float(np.quantile(ph,.95)))
+        trees[tooth]=cKDTree(p)
+    target=float(np.clip(np.median(neighbor_heights),max(3.,min_height),max(10.,min_height))) if neighbor_heights else max(height,min_height)
+    i,j=edges.T
+    lengths=np.linalg.norm(v[i]-v[j],axis=1)
+    graph=coo_matrix((np.r_[lengths,lengths],(np.r_[i,j],np.r_[j,i])),shape=(len(v),len(v))).tocsr()
+    gd=dijkstra(graph,directed=False,indices=b,min_only=True)
+    assert np.isfinite(gd).all()
+    # Smooth transition: exactly zero displacement on the cervical boundary.
+    w=np.clip(gd/3.,0.,1.);w=w*w*(3-2*w)
+    direction=geometry["axis"]
+    tilt=np.zeros(3)
+    if direction is not None and direction@z>.35:
+        lateral=direction-z*(direction@z)
+        tilt=lateral/max(float(direction@z),.35)
+        norm=np.linalg.norm(tilt)
+        if norm>.35:tilt*=.35/norm
+    # For height and tilt, evaluate a compact bounded candidate grid; retain V3 as fallback.
+    # Axial shortening uses a smooth geodesic weight to keep the entire margin fixed.
+    desired=float(np.clip(target/max(height,1e-6),.60,1.25))
+    factors=sorted(set(round(x,5) for x in (1.,desired,np.clip(desired-.10,.60,1.25),np.clip(desired+.10,.60,1.25),.5*(1+desired))))
+    def score(p):
+        hh=(p-center)@z
+        actual=float(np.quantile(hh,.98))
+        shortfall=max(0.,min_height-actual)
+        # Robust approximation to adjacent occlusal level, not a clinical bite assessment.
+        height_loss=abs(actual-target) if neighbor_heights else 0.
+        contact_loss=0.;contacts={}
+        for tooth,tree in trees.items():
+            dist=tree.query(p,k=1)[0]
+            near=float(np.quantile(dist,.01));contacts[str(tooth)]=near
+            contact_loss+=max(0.,near-.4)+.5*max(0.,.08-near)
+        reg=float(np.quantile(np.linalg.norm(p-v,axis=1),.95))
+        score=height_loss+3*shortfall+.20*contact_loss+.08*reg
+        return score,{"height_mm":actual,"target_height_mm":target,"prep_min_height_mm":min_height,
+                      "neighbor_heights_mm":neighbor_heights,"contact_proxy_mm":contacts,"displacement_p95_mm":reg}
+    best=None; trials=[]
+    for factor in factors:
+        for blend in (0.,.5,1.):
+            p=v+w[:,None]*(h[:,None]*((factor-1)*z+blend*tilt)[None,:])
+            p[b]=v[b]
+            p=p.astype(np.float32)
+            sc,details=score(p)
+            # Avoid pathological deformation and retain existing triangle connectivity.
+            ll=np.linalg.norm(p[i]-p[j],axis=1)
+            stretch=np.maximum(ll/np.maximum(lengths,1e-9),lengths/np.maximum(ll,1e-9))
+            stretch95=float(np.quantile(stretch,.95))
+            valid,quality_detail=quality(p,f)
+            row={"height_factor":factor,"tilt_blend":blend,"score":float(sc),"topology_pass":valid,
+                 "stretch_p95":stretch95,"quality":quality_detail,**details}
+            trials.append(row)
+            if not valid or stretch95>1.5:continue
+            key=(sc,abs(factor-1)+blend*.1)
+            if best is None or key<best[0]:best=(key,p,row)
+    if best is None:raise RuntimeError("no topology-preserving body candidate")
+    _,p,row=best
+    assert np.array_equal(p[b],v[b].astype(np.float32))
+    return p,row,trials
+
 def main():
     project=Path(os.environ["TF_PROJECT"])
     out=Path(os.environ["TF_RESULTS"])/"template_geometric_pilot"
@@ -255,6 +329,9 @@ def main():
         if selected is None:raise RuntimeError("all candidates invalid")
         _,rigid,pred,chosen=selected
         write_mesh(d,"aligned_template",rigid,f)
+        write_mesh(d,"deformed_v3",pred,f)
+        pred_v3=pred.copy()
+        pred,body,body_trials=adapt_body(pred,f,b,edges,margin,geometry,chosen)
         write_mesh(d,"deformed_review",pred,f)
         for polarity,(_,pv,pr) in by_polarity.items():
             write_mesh(d,"direction_"+("positive" if polarity==1 else "negative"),pv,f)
@@ -264,7 +341,7 @@ def main():
         write_mesh(d,"reference",refv,reff)
         conv=CrownFDG(FDGConfig(resolution=128))
         metrics={}
-        for name,vertices in (("aligned",rigid),("deformed",pred)):
+        for name,vertices in (("aligned",rigid),("v3",pred_v3),("deformed",pred)):
             try:
                 metrics[name]=conv.get_roundtrip_geometry(refv,reff,margin,torch.as_tensor(vertices,device="cuda",dtype=torch.float32),torch.as_tensor(f,device="cuda",dtype=torch.long))
             except (ValueError,RuntimeError) as exc:
@@ -284,24 +361,28 @@ def main():
             distances=cKDTree(scan[:,:3]).query(pred,k=1)[0]
             scan_proximity=float(np.mean(distances<.15))
         else:scan_proximity=None
-        row={"fdi":fdi,"group_index":entry["group_index"],"chosen":chosen,"trials":trials,
+        row={"fdi":fdi,"group_index":entry["group_index"],"chosen":chosen,"trials":trials,"body":body,"body_trials":body_trials,
              "metrics":metrics,"polarity_metrics":polarity_metrics,"prep_points":len(geometry["prep"]),"neighbor_points":{str(t):len(p) for t,p in geometry["neighbors"].items()},"scan_vertex_fraction_within_0_15mm":scan_proximity,
              "review_gate":bool(chosen["topology_pass"] and max(chosen["boundary_to_margin_max_mm"],chosen["margin_to_boundary_max_mm"])<=.15 and chosen["stretch_p95"]<=2),
              "seconds":perf_counter()-started}
         report["cases"].append(row);save()
-        print(json.dumps({"event":"template_geometric_case",**{k:x for k,x in row.items() if k!="trials"}},ensure_ascii=False,allow_nan=False),flush=True)
+        print(json.dumps({"event":"template_geometric_case",**{k:x for k,x in row.items() if k not in ("trials","body_trials")}},ensure_ascii=False,allow_nan=False),flush=True)
     rows=report["cases"]
     summary={"cases":len(rows),"topology_pass":sum(r["chosen"]["topology_pass"] for r in rows),
              "review_gate_pass":sum(r["review_gate"] for r in rows),
              "mean_margin_max_mm":float(np.mean([r["chosen"]["margin_to_boundary_max_mm"] for r in rows])),
              "mean_stretch_p95":float(np.mean([r["chosen"]["stretch_p95"] for r in rows]))}
-    for name in ("aligned","deformed"):
+    for name in ("aligned","v3","deformed"):
         vals=[r["metrics"][name]["surface_p95_mm"] for r in rows if "surface_p95_mm" in r["metrics"][name]]
         summary[name+"_surface_p95_mm"]=float(np.mean(vals)) if vals else None
         summary[name+"_evaluated"]=len(vals)
     oracle=[min(v["surface_p95_mm"] for v in r["polarity_metrics"].values() if "surface_p95_mm" in v) for r in rows if any("surface_p95_mm" in v for v in r["polarity_metrics"].values())]
     summary["direction_oracle_p95_mm"]=float(np.mean(oracle)) if oracle else None
     summary["preparation_available"]=sum(r["prep_points"]>=20 for r in rows)
+    summary["body_topology_pass"]=sum(r["body"]["topology_pass"] for r in rows)
+    summary["body_height_mean_mm"]=float(np.mean([r["body"]["height_mm"] for r in rows]))
+    summary["body_target_height_mean_mm"]=float(np.mean([r["body"]["target_height_mm"] for r in rows]))
+    summary["body_improved_cases"]=sum(r["metrics"]["deformed"].get("surface_p95_mm",1e9)<r["metrics"]["v3"].get("surface_p95_mm",-1) for r in rows)
     report.update(complete=True,summary=summary);save()
     print(json.dumps({"event":"template_geometric_complete","directory":str(out),**summary}),flush=True)
 
