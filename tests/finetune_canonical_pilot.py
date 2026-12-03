@@ -17,7 +17,7 @@ from tests.audit_ai_conditions import get_geometry,corrected_inputs
 from tests.molar6_fdg_data import AUG_RUN,SOURCE,load_molar6_case
 from tests.finetune_fdg_pilot import Pilot
 from tests.run_wide_fdg_500 import WideFDGModel,create_light_fdg_model
-from tests.compare_wide_fdg_checkpoints import read_checkpoint,write_mesh,write_ply
+from tests.compare_wide_fdg_checkpoints import read_checkpoint,write_ply
 
 class CanonicalPilot(Pilot):
     def prepare_pair(self,e,raw,row):
@@ -128,9 +128,9 @@ class CanonicalPilot(Pilot):
                         if export:
                             d=self.output/self.mode/"meshes"/f"{e['split']}_{e['fdi']}_{e['group_index']:03d}"
                             d.mkdir(parents=True,exist_ok=True)
-                            write_mesh(d,f"epoch_{epoch:02d}",vn,fn)
+                            write_ply(d/f"epoch_{epoch:02d}.ply",vn,fn)
                             if not (d/"reference.ply").exists():
-                                write_mesh(d,"reference",self.ref_v,self.ref_f)
+                                write_ply(d/"reference.ply",self.ref_v,self.ref_f)
                                 write_ply(d/"input_points.ply",self.sample["jaw_points"].numpy())
                                 write_ply(d/"input_margin.ply",self.sample["margin_line"].numpy())
                 except (RuntimeError,ValueError) as exc:
