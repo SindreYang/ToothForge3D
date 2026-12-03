@@ -61,49 +61,63 @@ def distance_to_curve(points,line):
         result.append(np.sqrt(((a-u[...,None]*d[None])**2).sum(-1).min(1)))
     return np.concatenate(result)
 
-def align(v,boundary,margin):
-    # Source crown side determines its +Z; never use a target design crown.
-    line=v[boundary]
-    origin,axes=frame(line,v)
+def align(v,boundary,margin,scan):
+    # Fit in the *target margin plane*, not the cached XY plane.
+    # Estimate crown side using preparation points within the margin footprint,
+    # otherwise fall back to the supplied local +Z convention.
+    origin,axes=frame(v[boundary],v)
     vv=(v-origin)@axes
     ll=vv[boundary]
     uu=parameter(ll)
-    # Target coordinate convention: MD/BL/occlusal height, +Z outward.
     target_center=margin.mean(0)
+    _,_,vh=np.linalg.svd(margin-target_center,full_matrices=False)
+    z=vh[-1]
+    if z[2]<0:z=-z
+    x=vh[0];y=np.cross(z,x)
+    target_axes=np.column_stack((x,y,z))
+    mp=(margin-target_center)@target_axes
+    # Preparation points near the center distinguish the true crown side
+    # from an incorrectly oriented scan-derived global frame.
+    pp=(scan[:,:3]-target_center)@target_axes
+    span=np.ptp(mp,axis=0)
+    radial=np.linalg.norm(pp[:,:2]/np.maximum(span[:2]/2,.5),axis=1)
+    inner=pp[radial<.65,2]
+    pos=int((inner>.7).sum());neg=int((inner<-.7).sum())
+    if neg>=max(8,2*pos):
+        target_axes[:,1:]*=-1
+        mp=(margin-target_center)@target_axes
     t=np.arange(128)/128
-    src=sample(ll,t)
-    src_mean=src.mean(0)
-    sc=src-src_mean
+    src=sample(ll,t);src_mean=src.mean(0);sc=src-src_mean
+    # Only same oriented boundary traversal in the crown-facing plane.
+    area=lambda q:float(np.sum(q[:,0]*np.roll(q[:,1],-1)-q[:,1]*np.roll(q[:,0],-1)))
+    sign=1 if area(src)*area(mp)>0 else -1
     candidates=[]
-    for sign in (1,-1):
-        for phase in t:
-            dst=sample(margin,phase+sign*t)
-            dc=dst-dst.mean(0)
-            u,_,vt=np.linalg.svd(sc[:,:2].T@dc[:,:2])
-            fix=np.eye(2);fix[-1,-1]=np.linalg.det(u@vt)
-            rot=u@fix@vt
-            xy=sc[:,:2]@rot
-            scale=np.clip((xy*dc[:,:2]).sum()/max((xy*xy).sum(),1e-8),.65,1.55)
-            # Uniform and mildly anisotropic variants. Z scale tied to XY only.
-            for anis in (False,True):
-                scales=np.full(2,scale)
-                if anis:scales=np.clip((xy*dc[:,:2]).sum(0)/np.maximum((xy*xy).sum(0),1e-8),.7,1.45)
-                q=np.column_stack((xy*scales,sc[:,2]*np.sqrt(scales.prod())))+dst.mean(0)
-                err=np.sqrt(((q-dst)**2).sum(-1).mean())
-                objective=err+.12*np.linalg.norm(np.log(scales))
-                candidates.append((float(objective),float(err),sign,float(phase),rot,scales,dst.mean(0)))
-    candidates.sort(key=lambda x:x[0])
-    # Keep distinct phases and orientations; do not rank on reference accuracy.
-    selected=[]
+    for phase in t:
+        dst=sample(mp,phase+sign*t);dc=dst-dst.mean(0)
+        u,_,vt=np.linalg.svd(sc[:,:2].T@dc[:,:2])
+        fix=np.eye(2);fix[-1,-1]=np.linalg.det(u@vt)
+        rot=u@fix@vt;xy=sc[:,:2]@rot
+        scale=np.clip((xy*dc[:,:2]).sum()/max((xy*xy).sum(),1e-8),.65,1.55)
+        for anis in (False,True):
+            scales=np.full(2,scale)
+            if anis:scales=np.clip((xy*dc[:,:2]).sum(0)/np.maximum((xy*xy).sum(0),1e-8),.7,1.45)
+            q=np.column_stack((xy*scales,sc[:,2]*np.sqrt(scales.prod())))+dst.mean(0)
+            err=np.sqrt(((q-dst)**2).sum(-1).mean())
+            objective=err+.12*np.linalg.norm(np.log(scales))
+            candidates.append((float(objective),float(err),float(phase),rot,scales,dst.mean(0)))
+    candidates.sort(key=lambda x:x[0]);selected=[]
     for c in candidates:
-        if any(c[2]==p[2] and abs((c[3]-p[3]+.5)%1-.5)<.08 for p in selected):continue
+        if any(abs((c[2]-p[2]+.5)%1-.5)<.08 for p in selected):continue
         selected.append(c)
         if len(selected)==6:break
-    for obj,err,sign,phase,rot,scale,translation in selected:
+    for obj,err,phase,rot,scale,translation in selected:
         a=vv-src_mean
         rigid=np.column_stack((a[:,:2]@rot*scale,a[:,2]*np.sqrt(scale.prod())))+translation
-        goal=sample(margin,phase+sign*uu)
-        yield rigid,goal,{"alignment_score":obj,"initial_margin_rms_mm":err,"phase":phase,"direction":sign,"xy_scale":scale.tolist()}
+        goal=sample(mp,phase+sign*uu)
+        yield rigid,goal,{"alignment_score":obj,"initial_margin_rms_mm":err,"phase":phase,"direction":sign,
+                         "xy_scale":scale.tolist(),"target_normal":target_axes[:,2].tolist(),
+                         "central_scan_positive":pos,"central_scan_negative":neg},target_axes,target_center
+
 
 def deform(v,edges,boundary,goal,strength):
     # Screened harmonic displacement preserves cusp shape away from the margin.
@@ -159,24 +173,33 @@ def main():
         write_ply(d/"input_margin.ply",margin)
         write_ply(d/"input_scan.ply",scan)
         selected=None;trials=[]
-        for k,(rigid,goal,meta) in enumerate(align(v,b,margin)):
+        for k,(rigid,goal,meta,axes,center) in enumerate(align(v,b,margin,scan)):
             for strength in (.025,.1):
                 deformed=deform(rigid,edges,b,goal,strength)
                 if not np.isfinite(deformed).all():continue
-                valid,detail=quality(deformed,f)
-                lengths=np.linalg.norm(rigid[edges[:,0]]-rigid[edges[:,1]],axis=1)
-                newlen=np.linalg.norm(deformed[edges[:,0]]-deformed[edges[:,1]],axis=1)
-                stretch=np.maximum(newlen/np.maximum(lengths,1e-9),lengths/np.maximum(newlen,1e-9))
-                boundary_error=distance_to_curve(deformed[b],margin)
-                reverse_error=distance_to_curve(sample(margin,np.arange(512)/512),deformed[b])
-                disp=np.linalg.norm(deformed-rigid,axis=1)
-                score=meta["alignment_score"]+.2*float(np.quantile(stretch,.95)-1)+.2*float(reverse_error.max())
-                row={**meta,"candidate":k,"strength":strength,"topology_pass":valid,"quality":detail,
-                     "boundary_to_margin_max_mm":float(boundary_error.max()),"margin_to_boundary_max_mm":float(reverse_error.max()),
-                     "stretch_p95":float(np.quantile(stretch,.95)),"max_displacement_mm":float(disp.max()),"score":float(score)}
-                trials.append(row)
-                key=(not valid,score)
-                if selected is None or key<selected[0]:selected=(key,rigid,deformed,row)
+                # Backtrack instead of collapsing boundary triangles onto the same
+                # piecewise linear segment; measure the actual float32 output.
+                for alpha in (1.,.995,.98,.95,.90,.80,.65):
+                    candidate=rigid+alpha*(deformed-rigid)
+                    world=(candidate@axes.T+center).astype(np.float32)
+                    valid,detail=quality(world,f)
+                    lengths=np.linalg.norm(rigid[edges[:,0]]-rigid[edges[:,1]],axis=1)
+                    newlen=np.linalg.norm(candidate[edges[:,0]]-candidate[edges[:,1]],axis=1)
+                    stretch=np.maximum(newlen/np.maximum(lengths,1e-9),lengths/np.maximum(newlen,1e-9))
+                    boundary_error=distance_to_curve(world[b],margin)
+                    reverse_error=distance_to_curve(sample(margin,np.arange(512)/512),world[b])
+                    disp=np.linalg.norm(candidate-rigid,axis=1)
+                    margin_max=max(float(boundary_error.max()),float(reverse_error.max()))
+                    score=meta["alignment_score"]+.2*float(np.quantile(stretch,.95)-1)+4*margin_max
+                    row={**meta,"candidate":k,"strength":strength,"alpha":alpha,"topology_pass":valid,"quality":detail,
+                         "boundary_to_margin_max_mm":float(boundary_error.max()),"margin_to_boundary_max_mm":float(reverse_error.max()),
+                         "stretch_p95":float(np.quantile(stretch,.95)),"max_displacement_mm":float(disp.max()),"score":score}
+                    trials.append(row)
+                    gate=valid and margin_max<=.15 and row["stretch_p95"]<=2
+                    key=(not gate,not valid,score)
+                    if selected is None or key<selected[0]:
+                        selected=(key,(rigid@axes.T+center).astype(np.float32),world,row)
+                    if gate:break
         if selected is None:raise RuntimeError("all candidates invalid")
         _,rigid,pred,chosen=selected
         write_mesh(d,"aligned_template",rigid,f)
@@ -200,7 +223,7 @@ def main():
         else:scan_proximity=None
         row={"fdi":fdi,"group_index":entry["group_index"],"chosen":chosen,"trials":trials,
              "metrics":metrics,"scan_vertex_fraction_within_0_15mm":scan_proximity,
-             "review_gate":bool(chosen["topology_pass"] and chosen["margin_to_boundary_max_mm"]<=.15 and chosen["stretch_p95"]<=2),
+             "review_gate":bool(chosen["topology_pass"] and max(chosen["boundary_to_margin_max_mm"],chosen["margin_to_boundary_max_mm"])<=.15 and chosen["stretch_p95"]<=2),
              "seconds":perf_counter()-started}
         report["cases"].append(row);save()
         print(json.dumps({"event":"template_geometric_case",**{k:x for k,x in row.items() if k!="trials"}},ensure_ascii=False,allow_nan=False),flush=True)
