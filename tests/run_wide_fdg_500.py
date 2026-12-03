@@ -596,6 +596,10 @@ if __name__=="__main__":
     if os.environ.get("GITHUB_ACTIONS") == "true":
         import subprocess
         message = subprocess.check_output(["git", "log", "-1", "--format=%B"], text=True)
+        if "[finetune-fdg-pilot]" in message.splitlines():
+            from tests.finetune_fdg_pilot import main
+            main()
+            raise SystemExit(0)
         if "[repair-fdg-oracle]" in message.splitlines():
             from tests.repair_fdg_oracle import main
             main()
