@@ -596,6 +596,10 @@ if __name__=="__main__":
     if os.environ.get("GITHUB_ACTIONS") == "true":
         import subprocess
         message = subprocess.check_output(["git", "log", "-1", "--format=%B"], text=True)
+        if "[finetune-canonical-precision]" in message.splitlines():
+            from tests.finetune_canonical_precision import main
+            main()
+            raise SystemExit(0)
         if "[audit-preparation-center]" in message.splitlines():
             from tests.audit_preparation_center import main
             main()
