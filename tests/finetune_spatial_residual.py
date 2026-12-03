@@ -2,6 +2,8 @@
 import os
 from pathlib import Path
 from collections import defaultdict
+import hashlib
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -11,6 +13,18 @@ from tests.finetune_fdg_pilot import Pilot
 from tests.run_wide_fdg_500 import WideFDGModel, create_light_fdg_model
 from tests.molar6_fdg_data import load_molar6_case
 from tests.compare_wide_fdg_checkpoints import read_checkpoint
+
+@contextmanager
+def paired_encoder_rng(device):
+    """PTv3 shuffles serialization orders even in eval. Isolate its RNG from training."""
+    device=torch.device(device)
+    devices=[device.index if device.index is not None else torch.cuda.current_device()] if device.type=="cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        torch.random.default_generator.manual_seed(2048)
+        if devices:
+            with torch.cuda.device(devices[0]):
+                torch.cuda.manual_seed(2048)
+        yield
 
 
 class SpatialResidual(nn.Module):
@@ -120,7 +134,7 @@ class SpatialFDGModel(WideFDGModel):
         return self
 
     def encode(self,batch):
-        with torch.no_grad():
+        with torch.no_grad(), paired_encoder_rng(batch["margin_line"].device):
             cache=super().encode(batch)
         volume,geo,center=self.spatial_adapter.encode(batch,cache,self.grid.expand(len(batch["jaw"]),-1,-1,-1,-1))
         cache.update(spatial_volume=volume,spatial_geometry=geo,spatial_center=center,spatial_margin=batch["margin_line"].float())
@@ -205,22 +219,76 @@ class ResidualPilot(Pilot):
         finally:
             self.condition=saved
 
+    @staticmethod
+    def frozen_digest(model):
+        h=hashlib.sha256()
+        for name,t in sorted(model.state_dict().items()):
+            if name.startswith("spatial_adapter."):continue
+            h.update(name.encode())
+            h.update(t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+        return h.hexdigest()
+
     @torch.no_grad()
     def check_zero(self,model,original,entries):
+        assert self.frozen_digest(model)==self.frozen_digest(original)
         maxdiff=0.
+        diagnostics=[]
+        c=model.config
+        stride=c.resolution//c.coarse_resolution
         for e in entries:
             self.activate(load_molar6_case(self,e))
-            old=original.encode(self.condition)
+            with paired_encoder_rng(self.condition["margin_line"].device):
+                old=original.encode(self.condition)
+            with paired_encoder_rng(self.condition["margin_line"].device):
+                repeat=original.encode(self.condition)
             new=model.encode(self.condition)
-            delta=float((old["coarse_logits"]-new["coarse_logits"]).abs().max())
-            for part in self.gt.split(8192):
+            keys=("global","volume","size","scale_mm","predicted_size","coarse_logits")
+            differences={k:float((old[k]-new[k]).abs().max()) for k in keys}
+            repeat_delta={k:float((old[k]-repeat[k]).abs().max()) for k in keys}
+            old_select=old["coarse_logits"].sigmoid()[0]>=c.structure_threshold
+            new_select=new["coarse_logits"].sigmoid()[0]>=c.structure_threshold
+            union=torch.nonzero(old_select|new_select)
+            child=torch.stack(torch.meshgrid(*[torch.arange(stride,device=union.device)]*3,indexing="ij"),dim=-1).reshape(-1,3)
+            candidates=(union[:,None]*stride+child[None]).reshape(-1,3)
+            outdiff={"fine_logits":0.,"dual_offsets":0.,"intersected_logits":0.}
+            fine_flips=0; near_threshold=0
+            for part in candidates.split(8192):
+                if not len(part):continue
                 a=original.predict_at_coords(old,part[None])
                 b=model.predict_at_coords(new,part[None])
-                delta=max(delta,*(float((a[k]-b[k]).abs().max()) for k in a))
+                for k in outdiff:
+                    outdiff[k]=max(outdiff[k],float((a[k]-b[k]).abs().max()))
+                ap=a["fine_logits"].sigmoid(); bp=b["fine_logits"].sigmoid()
+                fine_flips+=int(((ap>=c.fine_threshold)!=(bp>=c.fine_threshold)).sum())
+                near_threshold+=int(((ap-c.fine_threshold).abs()<=1e-6).sum())
+            old_coords=original.generate_coords(old)[0]
+            new_coords=model.generate_coords(new)[0]
+            old_mask=torch.zeros_like(self.lookup,dtype=torch.bool);old_mask[self.ids(old_coords)]=True
+            new_mask=torch.zeros_like(old_mask);new_mask[self.ids(new_coords)]=True
+            same=bool(torch.equal(old_coords,new_coords))
+            delta=max(*differences.values(),*outdiff.values(),*repeat_delta.values())
             maxdiff=max(maxdiff,delta)
-            assert torch.equal(original.generate_coords(old)[0],model.generate_coords(new)[0])
+            diagnostic={"event":"residual_zero_case","fdi":e["fdi"],"group_index":e["group_index"],
+                        "cache_max_abs":differences,"repeat_max_abs":repeat_delta,
+                        "candidate_output_max_abs":outdiff,"candidate_cells":len(candidates),
+                        "coarse_threshold_flips":int((old_select!=new_select).sum()),
+                        "fine_threshold_flips":fine_flips,"near_fine_threshold":near_threshold,
+                        "old_cells":len(old_coords),"new_cells":len(new_coords),
+                        "symmetric_difference":int((old_mask^new_mask).sum()),"same_coordinates":same}
+            self.emit(diagnostic)
+            diagnostics.append(diagnostic)
+            # Verify the complete autonomous inference path as well.
+            with paired_encoder_rng(self.condition["margin_line"].device):
+                op=original.predict(self.condition)[0]
+            npred=model.predict(self.condition)[0]
+            assert op["valid"]==npred["valid"]
+            assert torch.equal(op["coords"],npred["coords"]),f"autonomous prediction mismatch FDI={e['fdi']}"
+            if op["valid"]:
+                for k in ("dual_offsets","intersected_logits","estimated_size_mm","conditioned_size_mm"):
+                    maxdiff=max(maxdiff,float((op[k]-npred[k]).abs().max()))
+        assert all(r["same_coordinates"] and r["coarse_threshold_flips"]==0 and r["fine_threshold_flips"]==0 for r in diagnostics)
         assert maxdiff<=1e-6, f"nonzero initialization drift {maxdiff}"
-        self.emit({"event":"residual_zero_verified","cases":len(entries),"max_logit_or_offset_delta":maxdiff})
+        self.emit({"event":"residual_zero_verified","cases":len(entries),"max_logit_or_offset_delta":maxdiff,"frozen_weights_identical":True})
 
     @torch.no_grad()
     def sensitivity(self,model,entries,epoch):
@@ -269,6 +337,7 @@ class ResidualPilot(Pilot):
             p.requires_grad_(name.startswith("spatial_adapter."))
         model.eval()
         self.check_zero(model,original,[next(e for e in hold if e["fdi"]==f) for f in (16,26,36,46)])
+        frozen_before=self.frozen_digest(model)
         del original,base,weights
         opt=torch.optim.AdamW(model.spatial_adapter.parameters(),lr=1e-3,weight_decay=.01,betas=(.9,.95))
         self.report["trainable_parameters"]=sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -285,12 +354,19 @@ class ResidualPilot(Pilot):
             model.train()
             generator.manual_seed(155024+epoch)
             losses=defaultdict(float)
-            for i in np.random.default_rng(1024+epoch).permutation(len(bank)):
+            order=np.random.default_rng(1024+epoch).permutation(len(bank))
+            first_index=int(order[0])
+            for i in order:
                 self.activate(load_molar6_case(self,bank[int(i)]))
                 opt.zero_grad(set_to_none=True)
                 loss,terms=self.loss(model,generator)
                 if not bool(torch.isfinite(loss)):raise FloatingPointError("nonfinite loss")
                 loss.backward()
+                if epoch==1 and i==first_index:
+                    grad={name:float(p.grad.norm()) for name,p in model.spatial_adapter.named_parameters() if p.grad is not None}
+                    assert grad and all(np.isfinite(x) for x in grad.values()) and any(x>0 for x in grad.values())
+                    assert all(p.grad is None for name,p in model.named_parameters() if not name.startswith("spatial_adapter."))
+                    self.emit({"event":"residual_gradient_verified","gradient_norms":grad})
                 torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
                 opt.step()
                 for k,v in {"total":loss,**terms}.items():losses[k]+=float(v.detach())/len(bank)
@@ -319,7 +395,8 @@ class ResidualPilot(Pilot):
         state=torch.load(self.output/"pilot_best.pt",map_location="cpu",weights_only=True)
         model.load_state_dict(state["model"],strict=True)
         self.sensitivity(model,hold,best_epoch)
-        self.report.update(complete=True,best_epoch=best_epoch,gate_pass=passed,stage2_authorized=False)
+        assert frozen_before==self.frozen_digest(model), "frozen checkpoint changed"
+        self.report.update(complete=True,best_epoch=best_epoch,gate_pass=passed,stage2_authorized=False,frozen_weights_identical=True)
         self.emit({"event":"residual_complete","directory":str(self.output),"best_epoch":best_epoch,"gate_pass":passed,"stage2_authorized":False})
 
 def main():
