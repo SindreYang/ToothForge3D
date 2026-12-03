@@ -135,6 +135,59 @@ class SpatialFDGModel(WideFDGModel):
                 "intersected_logits":result["intersected_logits"]+delta[...,1:4],
                 "dual_offsets":(result["dual_offsets"]+.1*delta[...,4:7]).clamp(-.5,1.5)}
 
+    @staticmethod
+    def _slice_cache(cache,index):
+        # Keep the local residual tensors when generate_coords/predict processes one case.
+        return {k:(v[index:index+1] if isinstance(v,torch.Tensor) and v.ndim>0 and v.shape[0]==cache["volume"].shape[0] else v)
+                for k,v in cache.items()}
+
+    @torch.no_grad()
+    def generate_coords(self,cache):
+        # Mirror LightFDGModel.generate_coords, but keep spatial features in every
+        # chunk so the residual Fine head participates in the actual thresholding.
+        c=self.config
+        probs=cache["coarse_logits"].sigmoid().flatten(1)
+        result=[]
+        stride=c.resolution//c.coarse_resolution
+        children=torch.stack(torch.meshgrid(*[torch.arange(stride,device=probs.device)]*3,indexing="ij"),dim=-1).reshape(-1,3)
+        for i in range(len(probs)):
+            selected=torch.nonzero(probs[i]>=c.structure_threshold,as_tuple=True)[0]
+            if not len(selected):
+                result.append(torch.empty((0,3),device=probs.device,dtype=torch.long));continue
+            if len(selected)>c.max_coarse_cells:
+                raise RuntimeError(f"predicted coarse cells {len(selected)} exceeds max_coarse_cells={c.max_coarse_cells}")
+            parent=torch.stack((selected//(c.coarse_resolution*c.coarse_resolution),
+                                selected//c.coarse_resolution%c.coarse_resolution,
+                                selected%c.coarse_resolution),dim=-1)
+            coords=(parent[:,None]*stride+children[None]).reshape(-1,3)
+            one=self._slice_cache(cache,i)
+            scores=[self.predict_at_coords(one,p[None,start:start+8192])["fine_logits"][0]
+                    for start in range(0,len(coords),8192)
+                    for p in (coords,)]
+            score=torch.cat(scores).sigmoid()
+            fine=torch.nonzero(score>=c.fine_threshold,as_tuple=True)[0]
+            if len(fine)>c.max_output_cells:
+                raise RuntimeError(f"predicted fine cells {len(fine)} exceeds max_output_cells={c.max_output_cells}")
+            result.append(coords[fine])
+        return result
+
+    @torch.no_grad()
+    def predict(self,batch):
+        cache=self.encode(batch)
+        predicted=self.generate_coords(cache)
+        result=[]
+        for i,coords in enumerate(predicted):
+            if not len(coords):
+                result.append({"coords":coords,"valid":False});continue
+            one=self._slice_cache(cache,i)
+            parts=[self.predict_at_coords(one,part[None]) for part in coords.split(8192)]
+            result.append({"coords":coords,
+                "dual_offsets":torch.cat([p["dual_offsets"] for p in parts],dim=1)[0],
+                "intersected_logits":torch.cat([p["intersected_logits"] for p in parts],dim=1)[0],
+                "estimated_size_mm":cache["predicted_size"][i],
+                "conditioned_size_mm":cache["size"][i],"valid":True})
+        return result
+
 
 class ResidualPilot(Pilot):
     def __init__(self,project,source,output):
@@ -205,19 +258,18 @@ class ResidualPilot(Pilot):
         self.report["initial_checkpoint"]=str(path)
         sample=load_molar6_case(self,bank[0])["sample"]
         base=create_light_fdg_model(image_dim=sample["view_features"].shape[-1],margin_points=sample["margin_line"].shape[0],config=self.mc)
+        # Share the frozen condition encoder between reference and candidate to avoid
+        # allocating two PTv3 encoders on the runner GPU.
         original=WideFDGModel(base.condition_encoder,self.mc).cuda().eval()
         original.load_state_dict(weights,strict=True)
-        # Fresh independent encoder instance to avoid sharing module state.
-        other=create_light_fdg_model(image_dim=sample["view_features"].shape[-1],margin_points=sample["margin_line"].shape[0],config=self.mc)
-        model=SpatialFDGModel(other.condition_encoder,self.mc).cuda()
-        del base,other
+        model=SpatialFDGModel(base.condition_encoder,self.mc).cuda()
         missing,unexpected=model.load_state_dict(weights,strict=False)
         assert not unexpected and set(missing)=={k for k in model.state_dict() if k.startswith("spatial_adapter.")}
         for name,p in model.named_parameters():
             p.requires_grad_(name.startswith("spatial_adapter."))
         model.eval()
         self.check_zero(model,original,[next(e for e in hold if e["fdi"]==f) for f in (16,26,36,46)])
-        del original,weights
+        del original,base,weights
         opt=torch.optim.AdamW(model.spatial_adapter.parameters(),lr=1e-3,weight_decay=.01,betas=(.9,.95))
         self.report["trainable_parameters"]=sum(p.numel() for p in model.parameters() if p.requires_grad)
         self.report["total_parameters"]=sum(p.numel() for p in model.parameters())
