@@ -13,7 +13,9 @@ from scipy.spatial import cKDTree
 from sindre.utils3d.sindremesh import SindreMesh
 from src.utils import CrownFDG, FDGConfig
 from tests.finetune_fdg_pilot import Pilot
-from tests.molar6_fdg_data import load_molar6_case
+from tests.molar6_fdg_data import load_molar6_case, AUG_RUN, SOURCE
+from sindre.lmdb import Reader
+from process.process import normalize_record
 from tests.compare_wide_fdg_checkpoints import write_mesh, write_ply
 
 def boundary_loop(v,f):
@@ -61,62 +63,81 @@ def distance_to_curve(points,line):
         result.append(np.sqrt(((a-u[...,None]*d[None])**2).sum(-1).min(1)))
     return np.concatenate(result)
 
-def align(v,boundary,margin,scan):
-    # Fit in the *target margin plane*, not the cached XY plane.
-    # Estimate crown side using preparation points within the margin footprint,
-    # otherwise fall back to the supplied local +Z convention.
+def get_scan_geometry(raw,entry,margin):
+    """Recover observable scan geometry in the original cached local frame."""
+    raw=normalize_record(raw)
+    mesh=raw["current_mesh"]
+    v=np.asarray(mesh["vertices"],np.float64)
+    labels=np.asarray(mesh.get("vertex_labels",np.full(len(v),-1)),np.int64).reshape(-1)
+    table=mesh.get("fdi")
+    if table is not None and len(labels) and labels.min()>=0:
+        table=np.asarray(table,np.int64).reshape(-1)
+        if labels.max()<len(table):labels=table[labels]
+    with np.load(entry["original_path"],allow_pickle=False) as cached:
+        transform=np.asarray(cached["world_to_local"],np.float64)
+        shift=np.asarray(cached["center"],np.float64)
+    local=v@transform[:3,:3].T+transform[:3,3]-shift
+    fdi=entry["fdi"]
+    prep=local[labels==2000+fdi]
+    neighbors={t:local[labels==t] for t in (fdi-1,fdi+1)}
+    center=margin.mean(0)
+    direction=np.median(prep-center,axis=0) if len(prep)>=20 else np.zeros(3)
+    n=np.linalg.norm(direction)
+    axis=direction/n if n>.35 else None
+    return {"prep":prep,"neighbors":neighbors,"axis":axis}
+
+def align(v,boundary,margin,geometry):
     origin,axes=frame(v[boundary],v)
-    vv=(v-origin)@axes
-    ll=vv[boundary]
-    uu=parameter(ll)
+    vv=(v-origin)@axes;ll=vv[boundary];uu=parameter(ll)
     target_center=margin.mean(0)
     _,_,vh=np.linalg.svd(margin-target_center,full_matrices=False)
-    z=vh[-1]
-    if z[2]<0:z=-z
-    x=vh[0];y=np.cross(z,x)
-    target_axes=np.column_stack((x,y,z))
-    mp=(margin-target_center)@target_axes
-    # Preparation points near the center distinguish the true crown side
-    # from an incorrectly oriented scan-derived global frame.
-    pp=(scan[:,:3]-target_center)@target_axes
-    span=np.ptp(mp,axis=0)
-    radial=np.linalg.norm(pp[:,:2]/np.maximum(span[:2]/2,.5),axis=1)
-    inner=pp[radial<.65,2]
-    pos=int((inner>.7).sum());neg=int((inner<-.7).sum())
-    if neg>=max(8,2*pos):
-        target_axes[:,1:]*=-1
+    normal=vh[-1]
+    prep=geometry["prep"];axis=geometry["axis"]
+    if axis is None:
+        votes=[float(np.median((p-target_center)@normal)) for p in geometry["neighbors"].values() if len(p)>=20]
+        vote=float(np.median(votes)) if votes else 0.
+        confidence="neighbor_median" if abs(vote)>.8 else "unresolved"
+        preferred=normal*(1 if vote>=0 else -1) if confidence!="unresolved" else np.array([0.,0.,1.])
+    else:
+        vote=float(axis@normal)
+        confidence="preparation" if abs(vote)>.35 else "preparation_tilted"
+        preferred=axis
+    if normal@preferred<0:normal=-normal
+    for polarity in (1,-1):
+        z=normal*polarity;x=vh[0];y=np.cross(z,x)
+        target_axes=np.column_stack((x,y,z))
         mp=(margin-target_center)@target_axes
-    t=np.arange(128)/128
-    src=sample(ll,t);src_mean=src.mean(0);sc=src-src_mean
-    # Only same oriented boundary traversal in the crown-facing plane.
-    area=lambda q:float(np.sum(q[:,0]*np.roll(q[:,1],-1)-q[:,1]*np.roll(q[:,0],-1)))
-    sign=1 if area(src)*area(mp)>0 else -1
-    candidates=[]
-    for phase in t:
-        dst=sample(mp,phase+sign*t);dc=dst-dst.mean(0)
-        u,_,vt=np.linalg.svd(sc[:,:2].T@dc[:,:2])
-        fix=np.eye(2);fix[-1,-1]=np.linalg.det(u@vt)
-        rot=u@fix@vt;xy=sc[:,:2]@rot
-        scale=np.clip((xy*dc[:,:2]).sum()/max((xy*xy).sum(),1e-8),.65,1.55)
-        for anis in (False,True):
-            scales=np.full(2,scale)
-            if anis:scales=np.clip((xy*dc[:,:2]).sum(0)/np.maximum((xy*xy).sum(0),1e-8),.7,1.45)
-            q=np.column_stack((xy*scales,sc[:,2]*np.sqrt(scales.prod())))+dst.mean(0)
-            err=np.sqrt(((q-dst)**2).sum(-1).mean())
-            objective=err+.12*np.linalg.norm(np.log(scales))
-            candidates.append((float(objective),float(err),float(phase),rot,scales,dst.mean(0)))
-    candidates.sort(key=lambda x:x[0]);selected=[]
-    for c in candidates:
-        if any(abs((c[2]-p[2]+.5)%1-.5)<.08 for p in selected):continue
-        selected.append(c)
-        if len(selected)==6:break
-    for obj,err,phase,rot,scale,translation in selected:
-        a=vv-src_mean
-        rigid=np.column_stack((a[:,:2]@rot*scale,a[:,2]*np.sqrt(scale.prod())))+translation
-        goal=sample(mp,phase+sign*uu)
-        yield rigid,goal,{"alignment_score":obj,"initial_margin_rms_mm":err,"phase":phase,"direction":sign,
-                         "xy_scale":scale.tolist(),"target_normal":target_axes[:,2].tolist(),
-                         "central_scan_positive":pos,"central_scan_negative":neg},target_axes,target_center
+        t=np.arange(128)/128
+        src=sample(ll,t);src_mean=src.mean(0);sc=src-src_mean
+        # Only same oriented boundary traversal in the crown-facing plane.
+        area=lambda q:float(np.sum(q[:,0]*np.roll(q[:,1],-1)-q[:,1]*np.roll(q[:,0],-1)))
+        sign=1 if area(src)*area(mp)>0 else -1
+        candidates=[]
+        for phase in t:
+            dst=sample(mp,phase+sign*t);dc=dst-dst.mean(0)
+            u,_,vt=np.linalg.svd(sc[:,:2].T@dc[:,:2])
+            fix=np.eye(2);fix[-1,-1]=np.linalg.det(u@vt)
+            rot=u@fix@vt;xy=sc[:,:2]@rot
+            scale=np.clip((xy*dc[:,:2]).sum()/max((xy*xy).sum(),1e-8),.65,1.55)
+            for anis in (False,True):
+                scales=np.full(2,scale)
+                if anis:scales=np.clip((xy*dc[:,:2]).sum(0)/np.maximum((xy*xy).sum(0),1e-8),.7,1.45)
+                q=np.column_stack((xy*scales,sc[:,2]*np.sqrt(scales.prod())))+dst.mean(0)
+                err=np.sqrt(((q-dst)**2).sum(-1).mean())
+                objective=err+.12*np.linalg.norm(np.log(scales))
+                candidates.append((float(objective),float(err),float(phase),rot,scales,dst.mean(0)))
+        candidates.sort(key=lambda x:x[0]);selected=[]
+        for c in candidates:
+            if any(abs((c[2]-p[2]+.5)%1-.5)<.08 for p in selected):continue
+            selected.append(c)
+            if len(selected)==6:break
+        for obj,err,phase,rot,scale,translation in selected:
+            a=vv-src_mean
+            rigid=np.column_stack((a[:,:2]@rot*scale,a[:,2]*np.sqrt(scale.prod())))+translation
+            goal=sample(mp,phase+sign*uu)
+            yield rigid,goal,{"alignment_score":obj,"initial_margin_rms_mm":err,"phase":phase,"direction":sign,
+                             "xy_scale":scale.tolist(),"target_normal":target_axes[:,2].tolist(),
+                             "polarity":polarity,"axis_confidence":confidence,"axis_vote":vote,"prep_count":len(prep),"axis_alignment":float(z@preferred)},target_axes,target_center
 
 
 def deform(v,edges,boundary,goal,strength):
@@ -138,6 +159,27 @@ def quality(v,f):
     try:return True,CrownFDG.get_mesh_quality(v,f)
     except (ValueError,RuntimeError) as exc:return False,{"error":str(exc)}
 
+def scan_score(v,margin,geometry,meta):
+    center=margin.mean(0);z=np.asarray(meta["target_normal"])
+    prep=geometry["prep"]
+    height=float(np.quantile((v-center)@z,.98))
+    score=0.;details={"height_mm":height}
+    if len(prep)>=20:
+        ph=(prep-center)@z
+        p95=float(np.quantile(ph,.95))
+        penalty=max(0.,-float(np.median(ph)))+max(0.,p95+.4-height)
+        score+=3*penalty
+        details.update(prep_median_height_mm=float(np.median(ph)),prep_p95_height_mm=p95,prep_height_penalty=penalty)
+    elif meta["axis_confidence"]!="unresolved":
+        score+=3*max(0.,-meta["axis_alignment"])
+    for tooth,points in geometry["neighbors"].items():
+        if len(points)<20:continue
+        dd=cKDTree(points).query(v,k=1)[0]
+        contact=float(np.quantile(dd,.01))
+        details["neighbor_"+str(tooth)+"_distance_q01_mm"]=contact
+        score+=.15*max(0.,contact-.6)
+    return float(score),details
+
 def main():
     project=Path(os.environ["TF_PROJECT"])
     out=Path(os.environ["TF_RESULTS"])/"template_geometric_pilot"
@@ -146,6 +188,8 @@ def main():
     info=json.loads((source/"report.json").read_text())
     exp=Pilot(project,Path(os.environ["TF_DB"]),out)
     _,hold=exp.get_bank()
+    manifest=json.loads((project/"outputs/regression/runs"/AUG_RUN/"molar6/augmented_manifest.json").read_text())
+    source_by_path={row["path"]:row["source_index"] for row in manifest if row["mode"]=="full"}
     templates={}
     for fdi in (16,26,36,46):
         row=next(x for x in info["results"] if x["fdi"]==fdi)
@@ -169,11 +213,16 @@ def main():
         data=load_molar6_case(exp,entry,evaluation=False)["sample"]
         margin=data["margin_line"].numpy().astype(np.float64)
         scan=data["jaw_points"].numpy()
+        with Reader(str(SOURCE)) as reader:
+            geometry=get_scan_geometry(reader[int(source_by_path[entry["original_path"]])],entry,margin)
         d=out/f"{fdi}_{entry['group_index']:03d}";d.mkdir(exist_ok=True)
         write_ply(d/"input_margin.ply",margin)
         write_ply(d/"input_scan.ply",scan)
-        selected=None;trials=[]
-        for k,(rigid,goal,meta,axes,center) in enumerate(align(v,b,margin,scan)):
+        if len(geometry["prep"]):write_ply(d/"input_preparation.ply",geometry["prep"])
+        for t,p in geometry["neighbors"].items():
+            if len(p):write_ply(d/f"input_neighbor_{t}.ply",p)
+        selected=None;trials=[];by_polarity={}
+        for k,(rigid,goal,meta,axes,center) in enumerate(align(v,b,margin,geometry)):
             for strength in (.025,.1):
                 deformed=deform(rigid,edges,b,goal,strength)
                 if not np.isfinite(deformed).all():continue
@@ -190,20 +239,25 @@ def main():
                     reverse_error=distance_to_curve(sample(margin,np.arange(512)/512),world[b])
                     disp=np.linalg.norm(candidate-rigid,axis=1)
                     margin_max=max(float(boundary_error.max()),float(reverse_error.max()))
-                    score=meta["alignment_score"]+.2*float(np.quantile(stretch,.95)-1)+4*margin_max
+                    penalty,scan_detail=scan_score(world,margin,geometry,meta)
+                    score=meta["alignment_score"]+.2*float(np.quantile(stretch,.95)-1)+4*margin_max+penalty
                     row={**meta,"candidate":k,"strength":strength,"alpha":alpha,"topology_pass":valid,"quality":detail,
                          "boundary_to_margin_max_mm":float(boundary_error.max()),"margin_to_boundary_max_mm":float(reverse_error.max()),
-                         "stretch_p95":float(np.quantile(stretch,.95)),"max_displacement_mm":float(disp.max()),"score":score}
+                         "stretch_p95":float(np.quantile(stretch,.95)),"max_displacement_mm":float(disp.max()),"score":score,"scan_score":penalty,"scan_detail":scan_detail}
                     trials.append(row)
                     gate=valid and margin_max<=.15 and row["stretch_p95"]<=2
                     key=(not gate,not valid,score)
                     if selected is None or key<selected[0]:
                         selected=(key,(rigid@axes.T+center).astype(np.float32),world,row)
+                    if meta["polarity"] not in by_polarity or key<by_polarity[meta["polarity"]][0]:
+                        by_polarity[meta["polarity"]]=(key,world,row)
                     if gate:break
         if selected is None:raise RuntimeError("all candidates invalid")
         _,rigid,pred,chosen=selected
         write_mesh(d,"aligned_template",rigid,f)
         write_mesh(d,"deformed_review",pred,f)
+        for polarity,(_,pv,pr) in by_polarity.items():
+            write_mesh(d,"direction_"+("positive" if polarity==1 else "negative"),pv,f)
         # Reference is read only after the candidate has been selected by input and quality.
         with np.load(entry["original_path"],allow_pickle=False) as z:
             refv,reff=z["vertices"].copy(),z["faces"].copy()
@@ -216,13 +270,22 @@ def main():
             except (ValueError,RuntimeError) as exc:
                 if isinstance(exc,torch.cuda.OutOfMemoryError):raise
                 metrics[name]={"error":str(exc)}
-        # Unlabelled scan is preparation/neighbor mixture: proximity is not collision proof.
+        # Oracle comparison is diagnostic only; never select a candidate by reference error.
+        polarity_metrics={}
+        for polarity,(_,pv,pr) in by_polarity.items():
+            try:
+                pm=conv.get_roundtrip_geometry(refv,reff,margin,torch.as_tensor(pv,device="cuda",dtype=torch.float32),torch.as_tensor(f,device="cuda",dtype=torch.long))
+                polarity_metrics[str(polarity)]={"surface_p95_mm":pm["surface_p95_mm"],"selected":polarity==chosen["polarity"],"topology_pass":pm["topology_pass"]}
+            except (ValueError,RuntimeError) as exc:
+                if isinstance(exc,torch.cuda.OutOfMemoryError):raise
+                polarity_metrics[str(polarity)]={"error":str(exc)}
+        # Unsigned proximity is not collision proof.
         if bool(data["jaw_present"]):
             distances=cKDTree(scan[:,:3]).query(pred,k=1)[0]
             scan_proximity=float(np.mean(distances<.15))
         else:scan_proximity=None
         row={"fdi":fdi,"group_index":entry["group_index"],"chosen":chosen,"trials":trials,
-             "metrics":metrics,"scan_vertex_fraction_within_0_15mm":scan_proximity,
+             "metrics":metrics,"polarity_metrics":polarity_metrics,"prep_points":len(geometry["prep"]),"neighbor_points":{str(t):len(p) for t,p in geometry["neighbors"].items()},"scan_vertex_fraction_within_0_15mm":scan_proximity,
              "review_gate":bool(chosen["topology_pass"] and max(chosen["boundary_to_margin_max_mm"],chosen["margin_to_boundary_max_mm"])<=.15 and chosen["stretch_p95"]<=2),
              "seconds":perf_counter()-started}
         report["cases"].append(row);save()
@@ -236,6 +299,9 @@ def main():
         vals=[r["metrics"][name]["surface_p95_mm"] for r in rows if "surface_p95_mm" in r["metrics"][name]]
         summary[name+"_surface_p95_mm"]=float(np.mean(vals)) if vals else None
         summary[name+"_evaluated"]=len(vals)
+    oracle=[min(v["surface_p95_mm"] for v in r["polarity_metrics"].values() if "surface_p95_mm" in v) for r in rows if any("surface_p95_mm" in v for v in r["polarity_metrics"].values())]
+    summary["direction_oracle_p95_mm"]=float(np.mean(oracle)) if oracle else None
+    summary["preparation_available"]=sum(r["prep_points"]>=20 for r in rows)
     report.update(complete=True,summary=summary);save()
     print(json.dumps({"event":"template_geometric_complete","directory":str(out),**summary}),flush=True)
 
