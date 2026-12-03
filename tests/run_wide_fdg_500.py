@@ -596,6 +596,10 @@ if __name__=="__main__":
     if os.environ.get("GITHUB_ACTIONS") == "true":
         import subprocess
         message = subprocess.check_output(["git", "log", "-1", "--format=%B"], text=True)
+        if "[template-geometric-pilot]" in message.splitlines():
+            from tests.template_geometric_pilot import main
+            main()
+            raise SystemExit(0)
         if "[finetune-spatial-residual]" in message.splitlines():
             from tests.finetune_spatial_residual import main
             main()
