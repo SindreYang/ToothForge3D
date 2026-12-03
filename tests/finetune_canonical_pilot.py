@@ -74,7 +74,10 @@ class CanonicalPilot(Pilot):
         self.emit({"event":"canonical_prepared","split":e["split"],"fdi":e["fdi"],"group_index":e["group_index"],
                    "roundtrip_mm":roundtrip,"old_cells":len(sample["fdg_coords"]),"canonical_cells":len(coords),
                    "oracle_p95_mm":oracle["surface_p95_mm"],"canonical_crown_z_cos":audit["canonical_crown_z_cos"],**detail})
-        return old,new,{"frame":frame.tolist(),"origin":origin.tolist()}
+        # The design crown center is a training-only direction label. Never use it to construct an inference frame.
+        crown_axis=original["vertices"].astype(np.float64).mean(0)-origin
+        crown_axis/=max(float(np.linalg.norm(crown_axis)),1e-8)
+        return old,new,{"frame":frame.tolist(),"origin":origin.tolist(),"training_only_crown_axis":crown_axis.tolist(),"scan_axis_cosine_to_crown":float(crown_axis@frame[:,2])}
 
     @torch.no_grad()
     def evaluate(self,model,entries,epoch,export=False):
@@ -95,7 +98,18 @@ class CanonicalPilot(Pilot):
                  "flag_precision":tp/max(int(flags.sum()),1),"fine_recall":float(fine.float().mean())}
             torch.manual_seed(2048)
             torch.cuda.manual_seed_all(2048)
-            pred=model.predict(self.condition)[0]
+            try:
+                pred=model.predict(self.condition)[0]
+            except RuntimeError as exc:
+                # Preserve production limits. A capacity failure is a failed case,
+                # not a reason to abort the entire paired learning experiment.
+                message=str(exc)
+                if isinstance(exc,torch.cuda.OutOfMemoryError) or not any(k in message for k in ("超过 max_output_cells=","超过 max_coarse_cells=")):
+                    raise
+                row.update(iou=0.,precision=0.,recall=0.,decoded=False,capacity_exceeded=True,error=message)
+                rows.append(row)
+                self.emit({"event":"canonical_capacity_failure","arm":self.mode,"epoch":epoch,"split":e["split"],**row})
+                continue
             count=len(pred["coords"])
             hits=int((self.lookup[self.ids(pred["coords"])]>=0).sum()) if count else 0
             row.update(iou=hits/max(len(self.gt)+count-hits,1),precision=hits/max(count,1),recall=hits/len(self.gt),decoded=False)
@@ -123,7 +137,7 @@ class CanonicalPilot(Pilot):
                     if isinstance(exc,torch.cuda.OutOfMemoryError):raise
                     row["error"]=str(exc)
             rows.append(row)
-        result={"cases":len(rows),"decoded":sum(r["decoded"] for r in rows),"topology_pass":sum(bool(r.get("topology_pass")) for r in rows),"rows":rows}
+        result={"cases":len(rows),"decoded":sum(r["decoded"] for r in rows),"topology_pass":sum(bool(r.get("topology_pass")) for r in rows),"capacity_failures":sum(bool(r.get("capacity_exceeded")) for r in rows),"rows":rows}
         for k in ("iou","precision","recall","flag_recall","flag_precision","fine_recall","surface_p95_mm","largest_component","components","nonmanifold","boundary"):
             vals=[r[k] for r in rows if k in r]
             result[k]=float(np.mean(vals)) if vals else None
@@ -143,7 +157,7 @@ class CanonicalPilot(Pilot):
         bank,hold=self.get_bank()
         self.report.update(experiment="paired_canonical_last500",epochs=30,train_groups=20,holdout_groups=20,
                            steps_per_arm=600,arms=["old_frame","canonical_frame"],views_enabled=False,
-                           head_lr=3e-4,backbone_lr=3e-5,stage2_authorized=False,frames={},arms_results={})
+                           head_lr=3e-4,backbone_lr=3e-5,stage2_authorized=False,frames={},arms_results={},capacity_policy="preserve_limits_count_failed_cases")
         manifest=json.loads((self.project/"outputs/regression/runs"/AUG_RUN/"molar6/augmented_manifest.json").read_text())
         mapping={r["path"]:r for r in manifest if r["mode"]=="full"}
         self.cases={"old_frame":{},"canonical_frame":{}}
@@ -194,13 +208,13 @@ class CanonicalPilot(Pilot):
                     opt.step()
                     for k,v in {"total":loss,**terms}.items():losses[k]+=float(v.detach())/len(bank)
                 self.emit({"event":"canonical_pilot_train","arm":mode,"epoch":epoch,"loss":dict(losses)})
+                self.save_checkpoint(model,opt,epoch,"pilot_last")
                 if epoch not in (1,5,10,15,20,25,30):continue
                 val=self.evaluate(model,hold,epoch,export=True)
                 tr=self.evaluate(model,bank,epoch,export=True)
-                self.save_checkpoint(model,opt,epoch,"pilot_last")
                 # Compare to the original cached full-input baseline, not merely the
                 # potentially weaker rotated/masked epoch-0 baseline.
-                gate=bool(val["decoded"]==20 and val["iou"]>=.18904797 and val["flag_recall"]>=.29241863
+                gate=bool(val["decoded"]==20 and tr["decoded"]==20 and val["iou"]>=.18904797 and val["flag_recall"]>=.29241863
                           and val["flag_precision"]>=.43148549 and val["precision"]>=.20618464
                           and val["surface_p95_mm"] is not None and val["surface_p95_mm"]<=2.63064618*.85
                           and val["nonmanifold"]<=2348.65 and val["boundary"]<=4060.35)
