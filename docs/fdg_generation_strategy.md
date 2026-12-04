@@ -155,3 +155,8 @@ CPU 增强 run 47371420352 已通过，日志 V4_AUG_SUMMARY {'train': 3640, 'va
 ### VAE 官方配置版本修订
 
 RTX4090 run 47372451395 第二次初始化失败，错误为 FlexiDualGridVaeEncoder 不接收 up_block_type；旧固定版本的 encoder JSON 并非正确的构造契约。核对微软 Hugging Face 官方 Encoder 配置及 2025-12-23 修正提交 8f80e86a6862e1965c4b455b039ee2111cd3e096，使用该固定 revision 的 encoder JSON（down_block_type 为 SparseResBlockS2C3d），其余权重和 decoder JSON 保持原 revision，仍 strict load；不继续靠逐项删除未知参数绕过错误。A 提交 8b7d400，B 提交 837f8e3，已触发新一轮 CI，尚未验证实际加载、梯度与训练。4005条增强条件与880个目标已完成，独立 latent 缓存待生成。
+
+
+### V4 双卡只读监控
+
+新增 `.github/workflows/v4_live_monitor.yml`，使用剩余 Linux Runner，CUDA_VISIBLE_DEVICES=""，每60秒读取 nvidia-smi、两组训练目录的原子 report.json、最近训练指标及错误，不占用训练 GPU、不加训练锁、不修改进程。单次监控60轮，最长65分钟。监控 run [47373441247](https://github.com/SindreYang/ToothForge3D/actions/runs/47373441247) 已进入采集步骤。运行中的 GitHub 日志可能暂不能通过 API 下载，不能据此宣称训练迭代已发生。A run 47372683986 仍处执行阶段；B run 47372675216 已成功加载官方 Encoder/Decoder 并完成真实 latent 解码（surface P95=0.030759 mm，margin-to-surface max=0.076541 mm），但拓扑未通过（240 nonmanifold edges，617 boundary edges），首次反向传播在 flex_gemm sparse submanifold conv backward 中因 NoneType.reshape 失败，未完成优化步骤。后续须针对冻结 Decoder 的输入梯度路径修复并验证，保持 A/B 同架构、同病例和监督定义，不以此宣称拟合成功。
