@@ -1,0 +1,35 @@
+name: Check private SindrePy access on L40S
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_sindre_access.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-sindre-access
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 3
+    steps:
+      - name: Check existing private repository access without exposing credentials
+        shell: bash
+        run: |
+          set +e
+          echo "GH CLI:"
+          if command -v gh >/dev/null 2>&1; then gh auth status 2>&1 | sed -E 's/(token: ).*/\1[redacted]/'; else echo "gh not installed"; fi
+          echo "Git credential helper:"
+          git config --show-origin --get-all credential.helper || true
+          echo "Private SindrePy remote access:"
+          timeout 12s git ls-remote https://github.com/SindreYang/SindrePy.git HEAD 2>&1 | head -10
+          echo "Installed distribution metadata:"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python - <<'PY'
+          import importlib.metadata as m
+          d=m.distribution("sindre")
+          print(d.read_text("METADATA"))
+          print("ENTRYPOINTS",d.read_text("entry_points.txt"))
+          print("TOP_LEVEL",repr(d.read_text("top_level.txt")))
+          PY
