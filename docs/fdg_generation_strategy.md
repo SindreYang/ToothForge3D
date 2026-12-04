@@ -160,3 +160,8 @@ RTX4090 run 47372451395 第二次初始化失败，错误为 FlexiDualGridVaeEnc
 ### V4 双卡只读监控
 
 新增 `.github/workflows/v4_live_monitor.yml`，使用剩余 Linux Runner，CUDA_VISIBLE_DEVICES=""，每60秒读取 nvidia-smi、两组训练目录的原子 report.json、最近训练指标及错误，不占用训练 GPU、不加训练锁、不修改进程。单次监控60轮，最长65分钟。监控 run [47373441247](https://github.com/SindreYang/ToothForge3D/actions/runs/47373441247) 已进入采集步骤。运行中的 GitHub 日志可能暂不能通过 API 下载，不能据此宣称训练迭代已发生。A run 47372683986 仍处执行阶段；B run 47372675216 已成功加载官方 Encoder/Decoder 并完成真实 latent 解码（surface P95=0.030759 mm，margin-to-surface max=0.076541 mm），但拓扑未通过（240 nonmanifold edges，617 boundary edges），首次反向传播在 flex_gemm sparse submanifold conv backward 中因 NoneType.reshape 失败，未完成优化步骤。后续须针对冻结 Decoder 的输入梯度路径修复并验证，保持 A/B 同架构、同病例和监督定义，不以此宣称拟合成功。
+
+
+### B 组冻结 Decoder 的 FlexGEMM 反向兼容修复
+
+已对照 FlexGEMM 源码 6dd94a859c26ee8246888502eada3dd8ad85532e 的 submanifold_conv3d.py：隐式 GEMM 四条分支会无条件 reshape grad_weight，而冻结卷积核时该梯度允许为 None；与 run 47372675216 的第312行异常相符。B 分支提交 ccb23a6、85a5ba7，仅在训练进程内对已校验的源码形态增加 None 防护（同时处理无 bias 的情况），不改共享 conda 环境、不解冻官方权重、不改变监督定义。训练前执行真实 CUDA 冻结/非冻结卷积输入梯度一致性检查（FP16、相同输入和权重），必须通过后才进入300步拟合；正式几何梯度仍需通过既有 finite/nonzero gate。此修复尚未实际验收。A 原任务 47372683986 仍执行中，不重启；只读监控 47373441247 继续执行。数据增强完成状态不变。
