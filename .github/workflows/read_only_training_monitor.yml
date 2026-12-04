@@ -1,0 +1,50 @@
+name: Read-only training monitor
+on:
+  push:
+    branches:
+      - monitor/canonical-training
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: canonical-training-monitor-only
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    if: github.repository == 'SindreYang/ToothForge3D'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 2
+    env:
+      LOCAL_PROJECT: ${{ vars.TOOTHFORGE_LOCAL_PROJECT }}
+    steps:
+      - name: Read current training progress without GPU or training changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="${LOCAL_PROJECT:-/home/sindre/project/ToothForge3D}"
+          log="$project/outputs/regression/runs/47230285610-1/wide_fdg_500.log"
+          if [[ ! -r "$log" ]]; then
+            echo "Training log is not accessible on this runner. A shared filesystem or second runner on training host is required."
+            exit 1
+          fi
+          python3 - "$log" <<'PY'
+          import json, sys, os, time
+          from collections import deque
+          path=sys.argv[1]
+          allowed={"aug_train_start","aug_train_progress","aug_train_epoch","aug_train_validation","aug_train_complete"}
+          latest={}
+          with open(path,encoding="utf-8",errors="replace") as f:
+              for line in f:
+                  try:
+                      x=json.loads(line)
+                  except ValueError:
+                      continue
+                  if isinstance(x,dict) and x.get("event") in allowed:
+                      latest[x["event"]]=x
+          print(json.dumps({"event":"monitor_snapshot","log_age_seconds":round(time.time()-os.stat(path).st_mtime,1),"found":list(latest)}))
+          for key in ("aug_train_progress","aug_train_epoch","aug_train_validation","aug_train_complete"):
+              if key in latest:
+                  print(json.dumps(latest[key],ensure_ascii=False))
+          if not latest:
+              raise SystemExit("No recognized progress records")
+          PY
