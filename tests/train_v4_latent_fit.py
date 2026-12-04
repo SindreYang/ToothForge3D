@@ -6,7 +6,7 @@ from pathlib import Path
 from time import perf_counter
 import numpy as np
 import torch
-from src.v4_direct_geometry import prepare_geometry, geometry_loss
+from src.v4_direct_geometry import prepare_geometry, geometry_loss, patch_frozen_flex_gemm
 from torch.nn import functional as F
 from src.utils import CrownFDG,FDGConfig
 from src.v4_latent import LatentGenerator,ARCHITECTURE,RESOLUTION,make_targets,supervised_loss,metrics
@@ -103,6 +103,8 @@ def main():
         # Checkpoint frozen decoder blocks to reduce activation memory.
         for block in decoder.modules():
             if hasattr(block,"use_checkpoint"):block.use_checkpoint=True
+        patch_frozen_flex_gemm()
+        report["frozen_flex_gemm_gradient_check"]=True;save()
         geometry=prepare_geometry(fdg,support)
         torch.cuda.empty_cache()
         model=LatentGenerator().cuda().train()
