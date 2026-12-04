@@ -18,7 +18,7 @@ from sindre.lmdb import Reader
 from sindre.utils3d.sindremesh import SindreMesh
 from tests.audit_ai_conditions import get_geometry
 from tests.molar6_fdg_data import save_atomic
-from tests.canonical_data_paths import get_manifest_path, get_source_index_map, resolve_db_index
+from tests.canonical_data_paths import get_manifest_path, get_source_index_map, resolve_db_index, resolve_project_path
 from tests.prepare_canonical_full import POLICY,FDIS
 from tests.train_canonical_full_originals import FullOriginals
 
@@ -79,14 +79,15 @@ class PrepareAugmentations(FullOriginals):
         with Reader(str(self.source)) as reader:
             for gi,(_,rows) in enumerate(sorted(groups.items())):
                 full,=[r for r in rows if r["mode"]=="full"]
-                e=base_by_id[gi];assert e["original_path"]==full["path"] and e["source_index"]==full["source_index"]
+                case_path=resolve_project_path(self.project,full["path"])
+                e=base_by_id[gi];assert Path(e["original_path"]).resolve()==case_path.resolve() and e["source_index"]==full["source_index"]
                 dest=root/f"{gi:03d}";dest.mkdir(exist_ok=True)
                 complete=dest/"complete.json"
                 base=torch.load(e["file"],map_location="cpu",weights_only=True)
                 assert base["entry"]==e and base["policy"]==POLICY and base["manifest_sha256"]==sha
                 s=base["sample"];m=s["margin_line"].numpy();points=s["jaw_points"].numpy();labels=s["jaw_labels"].numpy()
                 target=int(s["target_position"]);assert bool(s["jaw_present"]) and not bool(s["view_mask"].any())
-                _,g=get_geometry(reader[resolve_db_index(full["source_index"],source_map)],full)
+                _,g=get_geometry(reader[resolve_db_index(full["source_index"],source_map)],{**full,"path":str(case_path)})
                 frame=np.asarray(base["frame"]["frame"]);origin=np.asarray(base["frame"]["origin"])
                 assert np.allclose(frame,g["frame"],atol=1e-8)
                 prep_mask=g["labels"]==2000+e["fdi"]
