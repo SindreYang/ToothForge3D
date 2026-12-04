@@ -475,7 +475,10 @@ class LightFDGModel(nn.Module):
         gamma, beta = self.film(global_feature).chunk(2, dim=-1)
         volume = volume * (1 + 0.1 * torch.tanh(gamma)[..., None, None, None])
         volume = volume + beta[..., None, None, None]
-        volume = volume + self.backbone(volume)
+        if getattr(self.backbone, "conditioned", False):
+            volume = self.backbone(volume, conditions)
+        else:
+            volume = volume + self.backbone(volume)
         coarse_logits = self.coarse_head(volume)[:, 0]
         return {
             "volume": volume, "global": global_feature,
