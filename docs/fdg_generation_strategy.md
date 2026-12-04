@@ -165,3 +165,12 @@ RTX4090 run 47372451395 第二次初始化失败，错误为 FlexiDualGridVaeEnc
 ### B 组冻结 Decoder 的 FlexGEMM 反向兼容修复
 
 已对照 FlexGEMM 源码 6dd94a859c26ee8246888502eada3dd8ad85532e 的 submanifold_conv3d.py：隐式 GEMM 四条分支会无条件 reshape grad_weight，而冻结卷积核时该梯度允许为 None；与 run 47372675216 的第312行异常相符。B 分支提交 ccb23a6、85a5ba7，仅在训练进程内对已校验的源码形态增加 None 防护（同时处理无 bias 的情况），不改共享 conda 环境、不解冻官方权重、不改变监督定义。训练前执行真实 CUDA 冻结/非冻结卷积输入梯度一致性检查（FP16、相同输入和权重），必须通过后才进入300步拟合；正式几何梯度仍需通过既有 finite/nonzero gate。此修复尚未实际验收。A 原任务 47372683986 仍执行中，不重启；只读监控 47373441247 继续执行。数据增强完成状态不变。
+
+
+### V4 双卡完整数据 50 Epoch 对照（效率优先）
+
+用户要求两组均跑50轮并优先效率。使用独立分支 experiment/v4-geometry-direct-4090 上的同一训练入口，不改变512宽、8层、256³分辨率、官方冻结 Decoder 和 A/B 监督定义。B 单例 run 47373839462 已通过冻结 FlexGEMM 梯度验证，完成300步，末次 Loss=1.705307、预测结构 IoU=0.87234、Surface P95=1.95188mm、颈缘最大误差=1.46325mm，峰值 allocated=3450.94MiB；失败为95%结构门禁未通过，非运行崩溃。A 单例任务不被覆盖。
+
+新增 tests/prepare_v4_full50_cache.py、tests/train_v4_full50.py、.github/workflows/v4_full50.yml。首先从已完成的4005条件和880旋转目标一次性准备共享 FDG/Latent 缓存，4 CPU worker 与 GPU Encoder 重叠执行；训练通道统计仅用唯一训练目标，缓存原子落盘且严格检查完整性。共享缓存完成后矩阵任务分别绑定 L40S（Latent loss）及4090（几何 loss），同种子、同顺序、同 batch=4、50 Epoch、每轮910次更新、合计45500次更新/组、Fused AdamW、BF16（PTv3 FP32），余弦学习率3e-4至3e-5。B 批量官方解码并使用真实坐标路由，仍无直接 Latent Loss；A 冻结 Decoder 仅在定期几何验收时放入 GPU。训练数据读入内存、独立日志，每轮原子保存含优化器/调度器/RNG 的断点，重复运行同一提交同一 run 可恢复。365条件每轮验证，20独立原始病例在第1轮和每5轮自由解码，不以 GT routing 验收，完整20例几何结果方可选最佳权重。缓存或训练失败不静默丢弃病例；目前批量版本未验收，显存和吞吐须以实际报告为准。
+
+启动 CI [47378099734](https://github.com/SindreYang/ToothForge3D/actions/runs/47378099734)，先执行共享编码，成功后两 GPU 任务并行；保留 GPU UUID 锁与原训练，不抢占其他进程。监控工作流同步扩展 full50 与缓存读取。训练代码提交 2174201、0f7dda5，CI 95c740a；当前尚未确认共享编码完成或50轮实际训练启动。
