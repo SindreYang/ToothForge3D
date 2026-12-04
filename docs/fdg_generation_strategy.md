@@ -145,3 +145,8 @@ V4 训练默认 BF16 autocast（支持时），FP32 loss、优化器、敏感几
 2026-12-05（北京时间）：用户提供的 Runner 管理页面显示 L40-4090-1、L40-4090-3、L40-4090-4 空闲，L40-4090-2 忙碌，本地 RTX4060 Runner 离线。此前 V4 三项工作均指定 l40s-prepare，导致可用执行槽位未被利用。后续同一双卡数据主机的独立任务应允许通用 self-hosted/Linux/X64 Runner 调度，先检查共享项目目录、修复 DB 路径和 L40S/RTX4090 型号；不满足条件直接失败，不在错误主机训练。Runner 标签仅用于筛选执行环境，不等于 GPU 资源隔离。GPU 任务按具体 GPU UUID 设置 CUDA_VISIBLE_DEVICES，使用同一主机共享 datasets/.gpu-<UUID>.lock 加锁，并检查现有计算进程，不抢占或停止其他训练。CPU 数据准备使用 CUDA_VISIBLE_DEVICES="" 与独立数据锁，最多8个 worker，可与双 GPU 任务并行。不同实验使用独立输出目录及并发组；同一实验的新提交可替换旧排队任务，不取消其他实验或既有正式训练。不得宣称多个 Runner 等于多台独立 GPU 主机。
 
 本次三项工作已替换旧排队任务：A 原 run 47367927640 → [47371401792](https://github.com/SindreYang/ToothForge3D/actions/runs/47371401792)；B 原 run 47368824615 → [47371409830](https://github.com/SindreYang/ToothForge3D/actions/runs/47371409830)；CPU 增强原 run 47365436683 → [47371420352](https://github.com/SindreYang/ToothForge3D/actions/runs/47371420352)。旧三项均已确认取消，新三项均已获 Runner 并进入 in_progress。最新检查 A/B 正在获取固定版本 TRELLIS.2 源码及权重，CPU 已进入数据增强执行步骤；尚无训练 Loss、梯度、显存或完整增强验收结果。官方 VAE 历史重建任务及其他实验不因此取消。以后更新本节须以实际 CI/训练日志为依据，区分 Runner 启动、GPU 训练启动和训练完成。
+
+
+### 2026-12-05 最新数据验收及 VAE 兼容修复
+
+CPU 增强 run 47371420352 已通过，日志 V4_AUG_SUMMARY {'train': 3640, 'val': 365} targets 880 errors []。4005/4005 条条件、880 个 Z-only 旋转监督目标生成完成，原病例仍按训练/验证隔离；尚不代表全部 VAE latent 已编码。RTX4090 B run 47371409830 在官方模型初始化阶段失败：官方 encoder JSON 含 resolution 元数据，而固定源码的 FlexiDualGridVaeEncoder 构造函数不接收该参数。两分支均修复，仅在 Encoder 端移除 resolution 元数据，Decoder 保留分辨率参数，其余未知参数及权重严格校验；不改变官方权重。B 修复提交 32d06fd，A 修复提交 02a81fe。A 原任务 47371401792 仍处执行阶段，日志暂不可获取；新提交触发修复后的 CI，未确认任何 optimizer step 或 Loss。待实际运行验证兼容修复，不宣称训练成功。
