@@ -596,6 +596,10 @@ if __name__=="__main__":
     if os.environ.get("GITHUB_ACTIONS") == "true":
         import subprocess
         message = subprocess.check_output(["git", "log", "-1", "--format=%B"], text=True)
+        if "[train-encoder-wide]" in message.splitlines():
+            from tests.train_encoder_wide import main
+            main()
+            raise SystemExit(0)
         if "[train-canonical-surface-pilot]" in message.splitlines():
             from tests.train_canonical_surface_pilot import main
             main()

@@ -69,3 +69,7 @@ ToothForge3D 的核心是端到端 AI 生成高质量开放外冠，而不是研
 ## 7. 实验导出规范
 
 2026-12-04：实验网格及输入点云统一保存 PLY，不重复导出 STL。保留训练权重、指标 JSON、日志及必要的内部缓存。统一复用 `write_mesh`；保留既有病例目录与各阶段文件名。已经运行的固定提交继续使用其原始导出逻辑，不中断任务，不删除历史文件。后续独立监测工作流应使用包含此导出规范的训练代码版本。
+
+## Encoder-only + Wide MLP 微调
+
+保留原始轻量 PTv3 三阶段 32/64/96 编码器，去掉学习式 decoder；通过 pooling inverse 映射各层特征到原输入顺序，并用 192→32 投影适配现有 MCDG。基础 MLP 改为 161→1024→512→256→128→7；通过 SiLU 正负成对传递原始 logits 初始化旧函数，原有偏移/分类残差保留。PTv3 decoder 移除会改变条件特征，整个模型并非完全等价。继承 stage3 Best，128³、3640 个增强训练条件、双向表面距离监督（固定 GT 连接）不变，100 epoch；新 MLP 和融合投影 3e-4，其余 1e-5。训练 checkpoint 单独保存在 outputs/training/molar6_encoder_wide_v1，网格仅 PLY。加载新版权重前先构建 WideFDGModel 并调用 upgrade_wide_fdg，再 strict load。
