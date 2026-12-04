@@ -89,3 +89,12 @@ V3 保留 V2 的 PTv3 encoder-only 三尺度编码（64/128/256、448→256）�
 输出保持 32³×64 粗空间特征、128³ fine FDG 及 7 个输出（fine、dual offsets、intersection）。Wide MLP 为 585→1024→512→256→128→7，保留 Fourier、offset、classification 残差分支及既有 surface/FDG loss；原生 O-Voxel 几何解码接口不变。32³ 主干采用稠密卷积，128³ 继续按查询点预测，不建立 128³ 稠密特征张量。
 
 V3 通过 TF_ENCODER_VARIANT=v3 选择，独立目录 molar6_encoder_wide_v3。因为主干、FiLM 与输入通道均变更，V3 从新权重初始化，不把 Stage 3 或 V2 权重强制裁剪或填充；当前训练脚本仍要求 Stage 3 best 通过数据契约与原结构 strict load 检查，但不迁移其参数。全网学习率 3e-4。V1/V2 与原有 checkpoint 保留。先运行 L40S 独立 smoke：形状、有限 loss/梯度、每尺度点云融合梯度、三个 cross-attention 桥接梯度、skip 两路梯度、无效 token 屏蔽和有效 token 响应；有完整修复数据时再执行真实病例的一步训练。尚未完成实测前不宣称形态提升，也不自动启动长周期训练。
+
+
+## V4 候选：直接复用 TRELLIS.2 官方 Shape SC-VAE
+
+按最新决策，优先验证官方 FlexiDualGridVaeDecoder，而不是自行实现稀疏解码器。采用微软官方 shape_enc_next_dc_f16c32_fp16 与 shape_dec_next_dc_f16c32_fp16，32 维 raw sparse latent、16 倍空间倍率；固定源码 75fbf0183001ed9876c8dbb35de6b68552ee08bd 和权重 revision 8dd6d2f7837c6dc815b319d07f200418b99b1572，严格加载 safetensors。只使用形状模型，不下载 4B 完整生成 pipeline、纹理、Flow Transformer 权重。使用 src/trellis_shape_vae.py；解码独立重建 sparse tensor，不携带 GT subdivision cache，不执行模板回退、补洞、裁剪或贴线来掩盖原生误差。
+
+第一阶段：tests/audit_trellis_shape_vae.py 对修复后映射验证过的20个独立保留病例（每个 FDI 5 个）使用原始病例坐标，分别在128³、256³做原生 FDG 与 VAE 重建对比。记录表面 P95、采样最大值、双向颈缘距离、严格开放拓扑、耗时、显存及 latent token 数；输出本机 PLY、NPZ 和 JSON。研究初筛 P95<=0.15 mm、颈缘至表面最大距离<=0.3 mm、双向采样边界 P95<=0.3 mm；拓扑单独统计，不是临床验收。该实验不是 AI 条件生成，不使用验证病例更新权重。缺失依赖或重建失败应明确报告，不能换成自制 decoder。V1/V2/V3 和在途任务保留。
+
+后续架构（待重建证据确认）：PTv3/MCDG 条件 tokens → Conditional Transformer 预测稀疏坐标及每坐标32维 raw shape latent → 官方冻结 Shape VAE Decoder → O-Voxel Mesh。条件预测不得读取设计冠 latent 坐标作为推理输入；训练监督使用原始200个训练病例的离线 latent，保留20个独立验证病例。是否微调官方解码器、是否采用256³以及是否增加稀疏结构预测阶段，根据重建及条件预测效果决定。此提交仅接入官方 VAE 与验证流程，尚未实现条件 latent 生成训练，不得称为完整 V4。
