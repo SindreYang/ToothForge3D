@@ -54,7 +54,9 @@ def load_one_training_case(project,db,out):
 
 
 def main():
-    assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)
+    assert torch.cuda.device_count()==1 and "RTX 4090" in torch.cuda.get_device_name(0)
+    width=256
+    architecture="v4_axial_latent256_8_256"
     project=Path(os.environ["TF_PROJECT"]);db=Path(os.environ["TF_DB"])
     out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
     steps=int(os.environ.get("TF_V4_FIT_STEPS","300"))
@@ -62,7 +64,7 @@ def main():
     torch.manual_seed(20261204);torch.cuda.manual_seed_all(20261204)
     torch.set_float32_matmul_precision("high")
     amp=torch.cuda.is_bf16_supported()
-    report={"architecture":ARCHITECTURE,"model_revision":MODEL_REVISION,"resolution":RESOLUTION,
+    report={"architecture":architecture,"transformer_width":width,"gpu":torch.cuda.get_device_name(0),"model_revision":MODEL_REVISION,"resolution":RESOLUTION,
             "experiment":"single_training_case_fit","steps":steps,"amp":"bf16" if amp else "fp32",
             "history":[],"complete":False,"errors":[]}
     def save():save_json(out/"report.json",report)
@@ -96,7 +98,7 @@ def main():
         # The VAE is not used in backpropagation and does not occupy GPU memory
         # during the optimization loop.
         vae.cpu();torch.cuda.empty_cache()
-        model=LatentGenerator().cuda().train()
+        model=LatentGenerator(width=width,depth=8,heads=8).cuda().train()
         # PTv3 sparse convolution remains FP32 until its BF16 path passes
         # numerical acceptance. All other supported operations use autocast.
         point=model.condition_encoder.point_encoder
@@ -135,7 +137,7 @@ def main():
         # Save model and fit metrics before independent mesh decoding, so a
         # decoder error cannot erase the evidence of latent fitting.
         tmp=out/"fit.tmp"
-        torch.save(dict(model=model.state_dict(),architecture=ARCHITECTURE,steps=steps,
+        torch.save(dict(model=model.state_dict(),architecture=architecture,transformer_width=width,steps=steps,
                         latent_mean=mean.cpu(),latent_std=std.cpu(),resolution=RESOLUTION,
                         model_revision=MODEL_REVISION,manifest_sha256=digest,
                         case_source_index=entry["source_index"],pilot_only=True),tmp)
