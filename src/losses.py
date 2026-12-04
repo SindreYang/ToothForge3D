@@ -402,3 +402,54 @@ class CrownFDGLoss(nn.Module):
             terms["offset_mae"] = (offset[selected] - offset_gt[selected]).abs().mean()
         terms["loss"] = total
         return terms
+
+
+def bidirectional_surface_distance(
+    vertices: Tensor, faces: Tensor, reference_vertices: Tensor, reference_faces: Tensor,
+    *, samples: int = 2048, chunk_size: int = 256,
+    generator: torch.Generator | None = None,
+) -> dict[str, Tensor]:
+    """面积加权采样的双向三维表面距离，单位 mm。
+
+    预测顶点及真实参考冠必须使用同一局部毫米坐标系。三角面索引和
+    最近邻选择不可微；采样点对预测顶点保持梯度。该损失是采样
+    Chamfer 距离近似，不是精确点到三角面距离。
+    """
+    if samples <= 0 or chunk_size <= 0:
+        raise ValueError("samples and chunk_size must be positive")
+
+    def sample_surface(v: Tensor, f: Tensor) -> Tensor:
+        tri = v.float()[f.long()]
+        if not len(tri):
+            raise ValueError("surface distance requires nonempty triangles")
+        with torch.no_grad():
+            weights = torch.linalg.vector_norm(
+                torch.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=-1),
+                dim=-1,
+            )
+            if not torch.isfinite(weights).all() or not (weights.sum() > 0):
+                raise ValueError("surface sampling requires finite nonzero area")
+            idx = torch.multinomial(weights, samples, replacement=True, generator=generator)
+            uv = torch.rand((samples, 2), device=v.device, generator=generator)
+            root = uv[:, :1].sqrt()
+            bary = torch.cat((1-root, root*(1-uv[:, 1:]), root*uv[:, 1:]), dim=-1)
+        return (tri[idx] * bary[:, :, None]).sum(dim=1)
+
+    def directed(a: Tensor, b: Tensor) -> Tensor:
+        with torch.no_grad():
+            idx = torch.cat([
+                torch.cdist(p.detach()[None], b.detach()[None],
+                            compute_mode="donot_use_mm_for_euclid_dist")[0].argmin(dim=1)
+                for p in a.split(chunk_size)
+            ])
+        # Differentiate both directions through the selected predicted samples,
+        # without retaining the dense pairwise distance matrix in the graph.
+        return torch.linalg.vector_norm(a - b[idx], dim=-1).mean()
+
+    pred = sample_surface(vertices, faces)
+    with torch.no_grad():
+        target = sample_surface(reference_vertices.detach(), reference_faces)
+    forward = directed(pred, target)
+    reverse = directed(target, pred)
+    return {"loss": .5*(forward+reverse), "pred_to_reference_mm": forward,
+            "reference_to_pred_mm": reverse}
