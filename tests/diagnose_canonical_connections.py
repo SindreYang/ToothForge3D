@@ -47,7 +47,7 @@ def orient(f):
     conflicts=0
     directions=defaultdict(list)
     for t in f:
-        for a,b in zip(t,np.roll(t,-1)):directions[edge(a,b)].append(int(a)<int(b))
+        for u,w in zip(t,np.roll(t,-1)):directions[edge(u,w)].append(int(u)<int(w))
     conflicts=sum(len(d)==2 and d[0]==d[1] for d in directions.values())
     return f,int(mask.sum()),int(conflicts)
 
@@ -124,7 +124,7 @@ def metrics(exp,v,f):
     # report original winding conflicts separately from unresolved after orientation
     directions=defaultdict(list)
     for t in fn:
-        for a,b in zip(t,np.roll(t,-1)):directions[edge(a,b)].append(int(a)<int(b))
+        for u,w in zip(t,np.roll(t,-1)):directions[edge(u,w)].append(int(u)<int(w))
     result={"decoded":True,"vertices":len(vn),"faces":len(fn),"components":int(comp),
             "largest_component":float(np.bincount(labels).max()/len(vn)),
             "nonmanifold":int(sum(n>2 for n in inc.values())),"boundary":len(b),
