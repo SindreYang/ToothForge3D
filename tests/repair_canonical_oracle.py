@@ -44,7 +44,8 @@ def solve(exp,coords,offsets,flags,cycles,frame):
     region={i for e in defects for i in e}
     # Expand twice, allowing new local faces across existing active cells.
     for _ in range(2):
-        region.update(i for _,_,q,_ in possible if any(j in region for j in q) for i in q)
+        previous=region.copy()
+        region.update(i for _,_,q,_ in possible if any(j in previous for j in q) for i in q)
     active=[p for p in possible if any(i in region for i in p[2])]
     new=[p for p in active if p[:2] not in old_keys]
     # New faces must lie near the actual design crown, training-label repair only.

@@ -3,10 +3,14 @@ on:
   push:
     branches:
       - monitor/canonical-training
+    paths:
+      - .github/workflows/read_only_training_monitor.yml
   pull_request:
     branches:
       - feat/wide-fdg-500-epochs
     types: [opened, synchronize, reopened]
+    paths:
+      - .github/workflows/read_only_training_monitor.yml
   workflow_dispatch:
 permissions:
   contents: read
