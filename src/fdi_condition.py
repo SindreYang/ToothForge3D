@@ -68,3 +68,15 @@ class FDIBlockModulation(nn.Module):
         gamma,beta=self.project(condition).chunk(2,dim=-1)
         residual=.1*torch.tanh(gamma[:,None])*self.norm(hidden)+beta[:,None]
         return hidden+torch.where(enabled[:,None,None],residual,torch.zeros_like(residual))
+
+
+def build_shape_condition_encoder(*, image_dim, margin_points=128, dedicated_fdis=None):
+    """V4 condition encoder; both modes keep geometry and neighboring context."""
+    from src.model import MCDGConditionEncoder
+    from src.encoder_wide_fdg_v2 import EncoderOnlyPTv3V2
+    return MCDGConditionEncoder(
+        image_dim=image_dim, hidden_dim=512, point_dim=256, num_heads=8,
+        margin_points=margin_points, view_tokens=4, jaw_tokens=64,
+        point_encoder=EncoderOnlyPTv3V2(),
+        target_condition=FDICondition(512, dedicated_fdis=dedicated_fdis),
+    )
