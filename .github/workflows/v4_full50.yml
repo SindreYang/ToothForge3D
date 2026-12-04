@@ -1,0 +1,105 @@
+name: V4 paired 50 epoch comparison
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_full50.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v4-full50
+  cancel-in-progress: false
+env:
+  TF_PROJECT: /home/elos/project/ToothForge3D
+  TF_DB: /home/elos/project/ToothForge3D/datasets/molar6_220_repaired_47305182737_1/molar6_220.db
+  OMP_NUM_THREADS: "4"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  SPARSE_CONV_BACKEND: flex_gemm
+jobs:
+  cache:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare shared official shape source and encode all targets once
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$TF_PROJECT/datasets"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          "$py" -m py_compile tests/prepare_v4_full50_cache.py tests/train_v4_full50.py
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-$GITHUB_RUN_ID/TRELLIS.2"
+          mkdir -p "$src"
+          if ! test -d "$src/.git"; then
+            git init "$src"
+            git -C "$src" remote add origin https://github.com/microsoft/TRELLIS.2.git
+            git -C "$src" -c http.version=HTTP/1.1 fetch --depth=1 origin 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+            git -C "$src" checkout --detach FETCH_HEAD
+          fi
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          test -z "$(git -C "$src" status --porcelain --untracked-files=no)"
+          export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA GeForce RTX 4090" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
+          flock -w 7200 9
+          for i in $(seq 1 240); do
+            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+            [[ -z "$active" ]] && break
+            echo "RTX4090_BUSY: preserve existing workload"
+            sleep 30
+          done
+          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+          exec 8>"$TF_PROJECT/datasets/.v4-full50-cache.lock"
+          flock -w 3600 8
+          "$py" -u -m tests.prepare_v4_full50_cache
+  train:
+    needs: cache
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: latent
+            gpu: NVIDIA L40S
+          - mode: geometry
+            gpu: NVIDIA GeForce RTX 4090
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 1440
+    env:
+      TF_V4_MODE: ${{ matrix.mode }}
+      TF_GPU_NAME: ${{ matrix.gpu }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run 50 epochs using shared verified cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-$GITHUB_RUN_ID/TRELLIS.2"
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-full50-$TF_V4_MODE-$GITHUB_RUN_ID"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          mkdir -p "$TF_RESULTS"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' -v name="$TF_GPU_NAME" '$1==name {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
+          flock -w 7200 9
+          for i in $(seq 1 240); do
+            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+            [[ -z "$active" ]] && break
+            echo "GPU_BUSY: preserve existing workload"
+            sleep 30
+          done
+          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+          "$py" -u -m tests.train_v4_full50
