@@ -4,6 +4,7 @@ on:
     branches: [monitor/canonical-training]
     paths:
       - .github/workflows/l40s_model_smoke.yml
+      - tests/__init__.py
 permissions:
   contents: read
 concurrency:
