@@ -38,16 +38,6 @@ def write_mesh(directory, name, vertices, faces):
     if not len(v) or not len(f) or f.ndim != 2 or f.shape[1] != 3 or f.min() < 0 or f.max() >= len(v):
         raise ValueError("empty or invalid triangles")
     write_ply(directory / (name + ".ply"), v, f)
-    # Raw PLY preserves topology; binary STL is for ordinary CAD viewers.
-    tri = v[f]
-    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20)
-    rec = np.zeros(len(f), dtype=[("normal", "<f4", (3,)), ("triangle", "<f4", (3, 3)), ("attr", "<u2")])
-    rec["normal"], rec["triangle"] = n, tri
-    with (directory / (name + ".stl")).open("wb") as stream:
-        stream.write(b"ToothForge3D raw mesh".ljust(80, b" "))
-        stream.write(np.asarray(len(f), dtype="<u4").tobytes())
-        stream.write(rec.tobytes())
 
 
 def read_checkpoint(path):
