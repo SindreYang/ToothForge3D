@@ -26,6 +26,13 @@ class FDICondition(nn.Module):
         self.fusion = nn.Sequential(nn.Linear(5*width,width),nn.LayerNorm(width),nn.SiLU(),
                                     nn.Linear(width,width))
 
+    def get_extra_state(self):
+        return {"dedicated_fdis": self.dedicated_fdis, "width": self.width}
+
+    def set_extra_state(self, state):
+        if state != self.get_extra_state():
+            raise ValueError("FDI checkpoint scope or width mismatch")
+
     @staticmethod
     def get_fdi(jaw, position):
         if jaw.ndim!=1 or position.shape!=jaw.shape:
