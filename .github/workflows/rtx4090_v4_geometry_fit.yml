@@ -12,7 +12,7 @@ permissions:
   contents: read
 concurrency:
   group: rtx4090-v4-geometry-fit
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   syntax:
     runs-on: ubuntu-latest
@@ -24,7 +24,7 @@ jobs:
   fit:
     needs: syntax
     if: github.repository == 'SindreYang/ToothForge3D' && github.ref == 'refs/heads/experiment/v4-geometry-direct-4090'
-    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 180
     env:
       TF_V4_FIT_STEPS: "300"
@@ -35,6 +35,15 @@ jobs:
       TF_PROJECT: /home/elos/project/ToothForge3D
       TF_DB: /home/elos/project/ToothForge3D/datasets/molar6_220_repaired_47305182737_1/molar6_220.db
     steps:
+      - name: Verify shared data host before executing
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
+          test -d "$TF_PROJECT/datasets"
+          test -f "$TF_DB" || test -d "$TF_DB"
+          nvidia-smi --query-gpu=name --format=csv,noheader | grep -Fx 'NVIDIA L40S'
+          nvidia-smi --query-gpu=name --format=csv,noheader | grep -Fx 'NVIDIA GeForce RTX 4090'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
