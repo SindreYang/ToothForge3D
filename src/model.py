@@ -301,7 +301,7 @@ class MCDGConditionEncoder(nn.Module):
                 ).clamp(0, 31)
                 projected_points = projected_points + self.relative_position_embedding(relative)
                 queries = self.jaw_queries.expand(points.shape[0], -1, -1)
-                jaw_context[present] = self.jaw_resampler(queries, projected_points)
+                jaw_context[present] = self.jaw_resampler(queries, projected_points).to(jaw_context.dtype)
                 jaw_token_mask[present] = True
         elif jaw_labels is not None or jaw_present is not None:
             raise ValueError("jaw_labels / jaw_present 不允许脱离 jaw_points 单独传入")
