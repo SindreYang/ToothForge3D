@@ -1,0 +1,112 @@
+name: L40S canonical data bundle preflight
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_canonical_data_preflight.yml
+      - tests/canonical_data_paths.py
+      - tests/prepare_canonical_full.py
+      - tests/finetune_canonical_pilot.py
+permissions:
+  contents: read
+concurrency:
+  group: l40s-canonical-data-preflight
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 35
+    steps:
+      - name: Sync clean source without touching data or weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /home/elos/project/ToothForge3D
+          tracked_dirty="$(git status --porcelain --untracked-files=no)"
+          if [[ -n "$tracked_dirty" ]]; then
+            echo "REFUSING_TO_OVERWRITE_MODIFIED_TRACKED_FILES"
+            printf '%s\n' "$tracked_dirty"
+            exit 1
+          fi
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            case "$path" in datasets/*|outputs/*|wheels/*|.venv/*|__pycache__/*) ;; *) echo "UNEXPECTED_UNTRACKED_FILE=$path"; exit 1 ;; esac
+          done < <(git ls-files --others --exclude-standard)
+          git fetch --no-tags origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          echo "SOURCE=$(git rev-parse --short HEAD)"
+      - name: Verify all 220 source mappings and all full/adapted paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /home/elos/project/ToothForge3D
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1 ~ /L40S/ {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          export TF_PROJECT=/home/elos/project/ToothForge3D
+          export TF_DB=/home/elos/project/ToothForge3D/datasets/molar6_220.db
+          export TF_RESULTS=/home/elos/project/ToothForge3D/outputs/regression/runs/$GITHUB_RUN_ID/preflight
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -m compileall -q tests
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import os,hashlib,json,collections
+          from pathlib import Path
+          import numpy as np,torch
+          from sindre.lmdb import Reader
+          from process import DentalCase
+          from tests.canonical_data_paths import get_manifest_path,get_source_index_map,resolve_db_index,resolve_project_path,get_adapted_case_path
+          root=Path(os.environ["TF_PROJECT"]);db_path=Path(os.environ["TF_DB"])
+          manifest_path=get_manifest_path(root);manifest=json.loads(manifest_path.read_text())
+          digest=hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+          sidecar=json.loads(db_path.with_suffix(".json").read_text())
+          assert sidecar["manifest_sha256"]==digest
+          mapping=get_source_index_map(db_path)
+          groups=collections.defaultdict(list)
+          for r in manifest:groups[r["group"]].append(r)
+          assert len(manifest)==4005 and len(groups)==220
+          assert collections.Counter(r["split"] for r in manifest)==collections.Counter(train=3640,val=365)
+          assert collections.Counter((rs[0]["split"],rs[0]["fdi"]) for rs in groups.values())==collections.Counter({(s,f):n for s,n in (("train",50),("val",5)) for f in (16,26,36,46)})
+          full_ok=adapted_ok=0
+          with Reader(str(db_path)) as reader:
+              assert len(reader)==220
+              for group,rows in groups.items():
+                  full,=[r for r in rows if r["mode"]=="full"]
+                  idx=resolve_db_index(full["source_index"],mapping)
+                  raw=reader[idx]
+                  dental=DentalCase(raw)
+                  assert int(dental.target_fdi)==int(full["fdi"])
+                  original=resolve_project_path(root,full["path"])
+                  adapted=get_adapted_case_path(root,full,mapping)
+                  with np.load(original,allow_pickle=False) as z:
+                      v=z["vertices"];f=z["faces"]
+                      assert v.ndim==2 and v.shape[1]==3 and f.ndim==2 and f.shape[1]==3
+                  with np.load(adapted,allow_pickle=False) as z:
+                      m=z["margin"];s=z["scan"]
+                      assert m.shape==(128,3) and s.ndim==2 and s.shape[1]==6 and len(s)>0
+                  full_ok+=1;adapted_ok+=1
+          ckpt=torch.load(root/"datasets/best.pt",map_location="cpu",weights_only=False)
+          assert ckpt["contract"]["manifest_sha256"]==digest
+          print("PREFLIGHT_OK","manifest_sha256",digest,"groups",len(groups),"rows",len(manifest),
+                "source_map",len(mapping),"db_records",220,"full_npz",full_ok,"adapted_npz",adapted_ok,
+                "best_epoch",ckpt.get("epoch"),"checkpoint_stage",ckpt.get("stage"))
+          PY
+      - name: Compile and smoke one canonical real case without starting training
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /home/elos/project/ToothForge3D
+          export TF_PROJECT=/home/elos/project/ToothForge3D
+          export TF_DB=/home/elos/project/ToothForge3D/datasets/molar6_220.db
+          export TF_RESULTS=/home/elos/project/ToothForge3D/outputs/regression/runs/$GITHUB_RUN_ID/preflight
+          export TF_LIMIT_CASES=1
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.prepare_canonical_full
+          "$conda_exe" run --no-capture-output -n ai python - <<'PY'
+          import json,os
+          from pathlib import Path
+          p=Path(os.environ["TF_RESULTS"])/"canonical_full_preparation"/"single_case.json"
+          report=json.loads(p.read_text())
+          assert len(report.get("cases",[]))==1, (len(report.get("cases",[])),report.get("errors"))
+          assert not report.get("errors"),report.get("errors")
+          print("CANONICAL_CASE_SMOKE_OK",report["cases"][0])
+          PY
