@@ -80,3 +80,12 @@ ToothForge3D 的核心是端到端 AI 生成高质量开放外冠，而不是研
 保持 Encoder-only 三阶段及精确 pooling inverse 对齐，不重新加入学习式 decoder。编码通道从 32/64/96 增至 64/128/256；拼接 448 通道，经两层投影输出逐点 256 维特征；MCDG 全局宽度 512，8 头注意力，同颌聚合 64 tokens。为隔离容量变量，编码深度保持 (1,1,1)，粗网格 32³、24 通道与细网格 128³ 保持不变；Wide MLP 隐层保持 1024/512/256/128，输入从 161 增至 545，输出仍为 7。保留原 Fourier、offset、intersection 残差头和 Loss。局部 token 尚未直接注入 FDG query，独立空间注意力实验另行评估。
 
 V2 不是函数等价的旧权重扩展：先严格检查 Stage 3 checkpoint，再仅迁移形状一致的 grid_stem/backbone/coarse_head；其余新参数重新初始化。旧空间主干学习率 1e-5，新参数 3e-4，新的优化器与独立 checkpoint 目录 molar6_encoder_wide_v2。V1 默认入口、权重与历史输出不改。设置 TF_ENCODER_VARIANT=v2、TF_ENCODER_MANIFEST、TF_ENCODER_SOURCE、TF_PROJECT、TF_DB、TF_RESULTS 可选择新实验；TF_ENCODER_SMOKE=1 仅执行真实训练一步、不覆盖权重。默认完整实验 100 epoch，可显式设置 TF_ENCODER_EPOCHS。L40S 独立验收优先，避免与已有训练争抢 GPU；不得据代码提交宣称精度或训练已通过。
+
+
+## V3：三维 U-Net 与多尺度条件交叉桥接（独立实验）
+
+V3 保留 V2 的 PTv3 encoder-only 三尺度编码（64/128/256、448→256）及 MCDG 512 维全局特征、64 个同颌 tokens。将原浅层 24 通道 3D CNN 替换为四级稠密 3D U-Net：32³×64 → 16³×128 → 8³×256 → 4³×384，再逐级上采样，分别与对应尺度 encoder 特征拼接、卷积融合并残差细化。32³、16³、8³ 均有同尺度 skip bridge；4³ 瓶颈、8³ 和 16³ decoder 增加空间 query 对 MCDG 有效条件 tokens 的 8 头 cross attention，带空间位置编码、mask、残差 FFN。保留全局 FiLM；缺失视图 tokens 不参与交叉注意力。局部条件不再只经 global pooling 注入空间主干。
+
+输出保持 32³×64 粗空间特征、128³ fine FDG 及 7 个输出（fine、dual offsets、intersection）。Wide MLP 为 585→1024→512→256→128→7，保留 Fourier、offset、classification 残差分支及既有 surface/FDG loss；原生 O-Voxel 几何解码接口不变。32³ 主干采用稠密卷积，128³ 继续按查询点预测，不建立 128³ 稠密特征张量。
+
+V3 通过 TF_ENCODER_VARIANT=v3 选择，独立目录 molar6_encoder_wide_v3。因为主干、FiLM 与输入通道均变更，V3 从新权重初始化，不把 Stage 3 或 V2 权重强制裁剪或填充；当前训练脚本仍要求 Stage 3 best 通过数据契约与原结构 strict load 检查，但不迁移其参数。全网学习率 3e-4。V1/V2 与原有 checkpoint 保留。先运行 L40S 独立 smoke：形状、有限 loss/梯度、每尺度点云融合梯度、三个 cross-attention 桥接梯度、skip 两路梯度、无效 token 屏蔽和有效 token 响应；有完整修复数据时再执行真实病例的一步训练。尚未完成实测前不宣称形态提升，也不自动启动长周期训练。
