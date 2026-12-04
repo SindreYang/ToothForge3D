@@ -174,3 +174,8 @@ RTX4090 run 47372451395 第二次初始化失败，错误为 FlexiDualGridVaeEnc
 新增 tests/prepare_v4_full50_cache.py、tests/train_v4_full50.py、.github/workflows/v4_full50.yml。首先从已完成的4005条件和880旋转目标一次性准备共享 FDG/Latent 缓存，4 CPU worker 与 GPU Encoder 重叠执行；训练通道统计仅用唯一训练目标，缓存原子落盘且严格检查完整性。共享缓存完成后矩阵任务分别绑定 L40S（Latent loss）及4090（几何 loss），同种子、同顺序、同 batch=4、50 Epoch、每轮910次更新、合计45500次更新/组、Fused AdamW、BF16（PTv3 FP32），余弦学习率3e-4至3e-5。B 批量官方解码并使用真实坐标路由，仍无直接 Latent Loss；A 冻结 Decoder 仅在定期几何验收时放入 GPU。训练数据读入内存、独立日志，每轮原子保存含优化器/调度器/RNG 的断点，重复运行同一提交同一 run 可恢复。365条件每轮验证，20独立原始病例在第1轮和每5轮自由解码，不以 GT routing 验收，完整20例几何结果方可选最佳权重。缓存或训练失败不静默丢弃病例；目前批量版本未验收，显存和吞吐须以实际报告为准。
 
 启动 CI [47378099734](https://github.com/SindreYang/ToothForge3D/actions/runs/47378099734)，先执行共享编码，成功后两 GPU 任务并行；保留 GPU UUID 锁与原训练，不抢占其他进程。监控工作流同步扩展 full50 与缓存读取。训练代码提交 2174201、0f7dda5，CI 95c740a；当前尚未确认共享编码完成或50轮实际训练启动。
+
+
+### 2026-12-05 02:48 CST 双卡实测及取消记录
+
+共享缓存 run 47378099734 成功：880/880，0错误，训练 token 74491。B 正式训练实际完成38轮及第39轮第1步（34581次更新），第38轮平均 Loss 0.829486、验证 Structure IoU 0.721246、Recall 0.850807、Precision 0.824692、标准化 Latent MAE 0.843252、峰值 allocated 7293.65 MiB、reserved 8140 MiB、每轮训练133.52秒。B 于 UTC 18:15:31 取消；A 正式任务日志持续 GPU_BUSY，UTC 18:25:18 取消，未发现 optimizer step，不能称为已训练。两组均未完成50轮。监控 47378181073 成功结束。B 冻结 decoder 反向兼容修复已通过实际批量训练，不重复修改。取消原因未知；第38轮断点文件实际存在性及几何验收报告仍待只读核实。未停止其他任务，未改变网络或监督方案。
