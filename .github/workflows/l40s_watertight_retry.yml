@@ -1,0 +1,42 @@
+name: Parallel CPU retry of rejected watertight references
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_watertight_retry.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: l40s-watertight-retry-v2
+  cancel-in-progress: false
+jobs:
+  retry:
+    if: github.repository == 'SindreYang/ToothForge3D' && github.ref == 'refs/heads/monitor/canonical-training'
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 90
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      TF_CPU_WORKERS: "8"
+      TF_PROJECT: /home/elos/project/ToothForge3D/outputs/migration/molar6_db_47305182737_1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retry only failed auxiliary meshes without touching training
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          test -d "$TF_PROJECT"
+          native="$TF_PROJECT/dependencies/sindre-bind-2.0.0-cp312"
+          test -f "$native/.verified"
+          export PYTHONPATH="$native${PYTHONPATH:+:$PYTHONPATH}"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
+          nproc
+          free -h
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.retry_watertight_aux
