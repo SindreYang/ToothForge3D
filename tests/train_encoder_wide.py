@@ -15,12 +15,14 @@ from tests.molar6_fdg_data import AUG_RUN,save_atomic
 from tests.run_wide_fdg_500 import WideFDGModel,create_light_fdg_model
 from src.encoder_wide_fdg import ARCHITECTURE,upgrade_wide_fdg
 from src.encoder_wide_fdg_v2 import ARCHITECTURE_V2,build_encoder_wide_v2,transfer_stage3_backbone
+from src.encoder_wide_fdg_v3 import ARCHITECTURE_V3,build_encoder_wide_v3
 from tests.train_canonical_surface_pilot import SurfacePilot
 
 EPOCHS=int(os.environ.get("TF_ENCODER_EPOCHS", "100"))
 VARIANT=os.environ.get("TF_ENCODER_VARIANT", "v1")
-assert VARIANT in ("v1", "v2")
+assert VARIANT in ("v1", "v2", "v3")
 if VARIANT == "v2": ARCHITECTURE=ARCHITECTURE_V2
+elif VARIANT == "v3": ARCHITECTURE=ARCHITECTURE_V3
 N=3640
 HEAD_LR=3e-4
 BACKBONE_LR=1e-5
@@ -127,7 +129,16 @@ class EncoderWideTraining(FullOriginals):
         base_model=create_light_fdg_model(image_dim=sample["view_features"].shape[-1],margin_points=sample["margin_line"].shape[0],config=self.mc)
         model=WideFDGModel(base_model.condition_encoder,self.mc).cuda()
         model.load_state_dict(initial["model"],strict=True)
-        if VARIANT == "v2":
+        if VARIANT == "v3":
+            del model,base_model
+            model=build_encoder_wide_v3(WideFDGModel,image_dim=sample["view_features"].shape[-1],
+                                        margin_points=sample["margin_line"].shape[0],config=self.mc).cuda()
+            self.mc=model.config
+            self.report.update(initialization="fresh_v3",initial_checkpoint=None,initial_epoch=0,
+                               verified_reference_checkpoint=str(source),backbone_lr=HEAD_LR)
+            self.emit({"event":"encoder_v3_initialization","initialization":"fresh_v3",
+                       "parameters":sum(p.numel() for p in model.parameters())})
+        elif VARIANT == "v2":
             old_state=initial["model"]
             del model,base_model
             model=build_encoder_wide_v2(WideFDGModel,image_dim=sample["view_features"].shape[-1],
@@ -146,7 +157,9 @@ class EncoderWideTraining(FullOriginals):
         torch.cuda.manual_seed_all(1024)
         heads=[];slow=[]
         for name,p in model.named_parameters():
-            if VARIANT=="v2":
+            if VARIANT=="v3":
+                heads.append(p)
+            elif VARIANT=="v2":
                 (slow if name.startswith(("grid_stem.","backbone.","coarse_head.")) else heads).append(p)
             else:
                 (heads if name.startswith(("local_head.","condition_encoder.point_encoder.fusion.")) else slow).append(p)
@@ -165,7 +178,7 @@ class EncoderWideTraining(FullOriginals):
                        "loss":float(loss.detach()),"grad_norm":float(grad),
                        "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20})
             return
-        persistent=self.project/"outputs/training"/("molar6_encoder_wide_v2" if VARIANT=="v2" else "molar6_encoder_wide_v1")
+        persistent=self.project/"outputs/training"/f"molar6_encoder_wide_{VARIANT}"
         persistent.mkdir(parents=True,exist_ok=True)
         resume=persistent/"last.pt";best_file=persistent/"best.pt"
         contract={"manifest_sha256":digest,"aug_inventory_sha256":hashlib.sha256((root/"inventory.json").read_bytes()).hexdigest(),
@@ -226,9 +239,9 @@ class EncoderWideTraining(FullOriginals):
 
 def main():
     if os.environ.get("GITHUB_ACTIONS")=="true":
-        if VARIANT=="v2":
+        if VARIANT in ("v2","v3"):
             if torch.cuda.device_count()!=1 or "L40S" not in torch.cuda.get_device_name(0):
-                raise RuntimeError("V2 requires isolated L40S")
+                raise RuntimeError("V2/V3 requires isolated L40S")
         elif os.environ.get("RUNNER_NAME")!="runner-toothforge3d-wsl2-rtx4060":
             raise RuntimeError("V1 historical entry requires dedicated 4060 runner")
     exp=EncoderWideTraining(Path(os.environ["TF_PROJECT"]),Path(os.environ["TF_DB"]),Path(os.environ["TF_RESULTS"])/"encoder_wide_training")
