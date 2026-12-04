@@ -138,3 +138,10 @@ V4 训练默认 BF16 autocast（支持时），FP32 loss、优化器、敏感几
 ### V4 对照实验：Latent 监督 vs 直接几何监督
 
 用户调整双卡实验，不再以隐藏宽度256 vs 512作为当前主要对照。A 保留 L40S run 47367927640，512宽、8层、300步、BF16、256³；B 使用独立 experiment/v4-geometry-direct-4090 分支和 RTX 4090，同网络同训练病例及同 seed，取消 Smooth L1 latent 和 cosine latent loss，保留相同稀疏结构 BCE/Dice；冻结官方 Shape VAE Decoder，通过官方稀疏解码器的可微 FDG 输出监督双顶点 offset、intersection logits、四级 subdivision logits，并检查几何梯度能到达预测 latent。训练使用 GT 有效坐标和从 FDG 坐标构建的 teacher routing cache，绝不把 GT latent 特征作为 decoder 输入；两组相同训练病例的 latent mean/std 用于还原尺度，B 中 latent MAE 仅诊断。B 并非仅对最终自由生成 mesh 做端到端 loss：硬拓扑选择不可微，先验证可微几何代理监督，推理/验收必须清空 GT routing 独立解码预测坐标与特征。比较固定步数下自由解码的双向 Surface P95、margin、拓扑、support IoU、latent MAE，显存和耗时分卡记录；跨 GPU 耗时不能作为架构或监督方式的严格因果比较。两组均保留单病例拟合性质，不代表泛化。旧 width256 run 47368331017 已触发，当前 connector 没有取消工作流动作，不再安排新宽度对照；4090 使用相同 UUID 锁避免抢占。新 B 的代码与工作流已提交，尚未验证梯度及显存是否能在24GB上稳定运行。
+
+
+### Runner 并行调度规范与 V4 执行记录
+
+2026-12-05（北京时间）：用户提供的 Runner 管理页面显示 L40-4090-1、L40-4090-3、L40-4090-4 空闲，L40-4090-2 忙碌，本地 RTX4060 Runner 离线。此前 V4 三项工作均指定 l40s-prepare，导致可用执行槽位未被利用。后续同一双卡数据主机的独立任务应允许通用 self-hosted/Linux/X64 Runner 调度，先检查共享项目目录、修复 DB 路径和 L40S/RTX4090 型号；不满足条件直接失败，不在错误主机训练。Runner 标签仅用于筛选执行环境，不等于 GPU 资源隔离。GPU 任务按具体 GPU UUID 设置 CUDA_VISIBLE_DEVICES，使用同一主机共享 datasets/.gpu-<UUID>.lock 加锁，并检查现有计算进程，不抢占或停止其他训练。CPU 数据准备使用 CUDA_VISIBLE_DEVICES="" 与独立数据锁，最多8个 worker，可与双 GPU 任务并行。不同实验使用独立输出目录及并发组；同一实验的新提交可替换旧排队任务，不取消其他实验或既有正式训练。不得宣称多个 Runner 等于多台独立 GPU 主机。
+
+本次三项工作已替换旧排队任务：A 原 run 47367927640 → [47371401792](https://github.com/SindreYang/ToothForge3D/actions/runs/47371401792)；B 原 run 47368824615 → [47371409830](https://github.com/SindreYang/ToothForge3D/actions/runs/47371409830)；CPU 增强原 run 47365436683 → [47371420352](https://github.com/SindreYang/ToothForge3D/actions/runs/47371420352)。旧三项均已确认取消，新三项均已获 Runner 并进入 in_progress。最新检查 A/B 正在获取固定版本 TRELLIS.2 源码及权重，CPU 已进入数据增强执行步骤；尚无训练 Loss、梯度、显存或完整增强验收结果。官方 VAE 历史重建任务及其他实验不因此取消。以后更新本节须以实际 CI/训练日志为依据，区分 Runner 启动、GPU 训练启动和训练完成。
