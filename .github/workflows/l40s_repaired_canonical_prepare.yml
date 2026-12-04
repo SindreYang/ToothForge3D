@@ -66,7 +66,9 @@ jobs:
                           assert np.array_equal(a[key],b[key]),key
           print("REPAIRED_INPUT_CONTRACT_OK cases=220")
           PY
-      - name: CPU MeshFix watertight references (preserve open targets)
+      - name: CPU MeshFix watertight references (independent auxiliary output)
+        id: watertight_aux
+        continue-on-error: true
         shell: bash
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -106,6 +108,16 @@ jobs:
           export PYTHONPATH="$native${PYTHONPATH:+:$PYTHONPATH}"
           "$conda_exe" run --no-capture-output -n ai python -u -c 'from sindre_bind.geometry.meshfix import mesh_fix; print("MESHFIX_NATIVE_IMPORT_OK")'
           "$conda_exe" run --no-capture-output -n ai python -u -m tests.prepare_watertight_aux
+      - name: Report auxiliary repair status independently of open-crown training
+        if: always()
+        shell: bash
+        env:
+          AUX_OUTCOME: ${{ steps.watertight_aux.outcome }}
+        run: |
+          echo "WATERTIGHT_AUX_OUTCOME=$AUX_OUTCOME"
+          if [[ "$AUX_OUTCOME" != success ]]; then
+            echo "::warning::Watertight references incomplete. Excluded from training; original verified open targets remain unchanged."
+          fi
       - name: GPU-isolated canonical preparation and geometry oracle
         shell: bash
         run: |
