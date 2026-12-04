@@ -23,10 +23,19 @@ jobs:
           cd "$project"
           echo "PROJECT_BEFORE=$(git rev-parse --short HEAD)"
           git status --short --branch
-          if [[ -n "$(git status --porcelain)" ]]; then
-            echo "REFUSING_TO_OVERWRITE_DIRTY_PROJECT"
+          tracked_dirty="$(git status --porcelain --untracked-files=no)"
+          if [[ -n "$tracked_dirty" ]]; then
+            echo "REFUSING_TO_OVERWRITE_MODIFIED_TRACKED_FILES"
+            printf '%s\\n' "$tracked_dirty"
             exit 1
           fi
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            case "$path" in
+              datasets/*|outputs/*|wheels/*|.venv/*|__pycache__/*) ;;
+              *) echo "UNEXPECTED_UNTRACKED_FILE=$path"; exit 1 ;;
+            esac
+          done < <(git ls-files --others --exclude-standard)
           remote="$(git remote get-url origin)"
           case "$remote" in
             *github.com/SindreYang/ToothForge3D.git|git@github.com:SindreYang/ToothForge3D.git) ;;
