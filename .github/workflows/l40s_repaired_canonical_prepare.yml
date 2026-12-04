@@ -13,7 +13,7 @@ jobs:
   prepare:
     if: github.repository == 'SindreYang/ToothForge3D'
     runs-on: [self-hosted, Linux, X64, l40s-prepare]
-    timeout-minutes: 180
+    timeout-minutes: 7200
     env:
       OMP_NUM_THREADS: "4"
       OPENBLAS_NUM_THREADS: "4"
@@ -66,6 +66,18 @@ jobs:
                           assert np.array_equal(a[key],b[key]),key
           print("REPAIRED_INPUT_CONTRACT_OK cases=220")
           PY
+      - name: CPU MeshFix watertight references (preserve open targets)
+        shell: bash
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.prepare_watertight_aux
       - name: GPU-isolated canonical preparation and geometry oracle
         shell: bash
         run: |
@@ -76,9 +88,15 @@ jobs:
           export CUDA_VISIBLE_DEVICES="$gpu"
           lock="/home/elos/project/ToothForge3D/datasets/.gpu-${gpu}.lock"
           exec 9>"$lock"
-          flock -n 9
-          active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
-          if [[ -n "$active" ]]; then echo "L40S_BUSY"; exit 1; fi
+          flock -w 1800 9
+          for i in $(seq 1 60); do
+            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+            [[ -z "$active" ]] && break
+            echo "L40S_BUSY: waiting for existing workloads, without stopping them"
+            nvidia-smi -i "$gpu" --query-compute-apps=pid,used_gpu_memory --format=csv,noheader
+            sleep 30
+          done
+          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
           echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
           conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
           "$conda_exe" run --no-capture-output -n ai python -u -c 'import torch,o_voxel; assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0); print("L40S_RUNTIME_OK",torch.__version__,o_voxel.__file__)'
@@ -114,3 +132,30 @@ jobs:
           assert len(train)==200 and len(val)==20 and not train&val
           print("CANONICAL_AUG_VERIFIED train=3640 val=365 total=4005 training_started=False")
           PY
+      - name: Strict one-step training smoke and continuation from verified Best
+        shell: bash
+        env:
+          TF_TRAIN_EPOCHS: "500"
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA L40S" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          lock="/home/elos/project/ToothForge3D/datasets/.gpu-${gpu}.lock"
+          exec 9>"$lock"
+          flock -w 1800 9
+          for i in $(seq 1 60); do
+            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+            [[ -z "$active" ]] && break
+            echo "L40S_BUSY: waiting for other compute processes"
+            sleep 30
+          done
+          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+          export TF_CONTINUE_BEST="$TF_PROJECT/datasets/best.pt"
+          test -s "$TF_CONTINUE_BEST"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u -c 'import torch; assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)'
+          TF_RESULTS="$TF_RESULTS/smoke" TF_TRAIN_SMOKE=1 "$conda_exe" run --no-capture-output -n ai python -u -m tests.train_canonical_augmentations
+          echo "SMOKE_PASSED_START_CONTINUATION"
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.train_canonical_augmentations
