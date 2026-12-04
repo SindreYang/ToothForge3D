@@ -1,0 +1,39 @@
+name: V4 Z-only open crown CPU augmentation
+on:
+  push:
+    branches: [feat/wide-fdg-500-epochs]
+    paths:
+      - .github/workflows/l40s_v4_z_augmentations.yml
+      - src/z_only_frame.py
+      - tests/prepare_v4_z_augmentations.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v4-z-only-augmentation
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'SindreYang/ToothForge3D' && github.ref == 'refs/heads/feat/wide-fdg-500-epochs'
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 90
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      TF_DB: /home/elos/project/ToothForge3D/datasets/molar6_220_repaired_47305182737_1/molar6_220.db
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare paired CPU augmentations without GPU access
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec 9>"$TF_PROJECT/datasets/.v4-z-only-augmentation.lock"
+          flock -n 9
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -m py_compile src/z_only_frame.py tests/prepare_v4_z_augmentations.py
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.prepare_v4_z_augmentations
