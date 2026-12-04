@@ -45,3 +45,51 @@ def geometry_loss(decoder,pred,mean,std,geometry):
         # connectivity are differentiable, unlike hard mesh topology selection.
         loss=offset+flag+sub
     return loss,{"geometry_offset":offset,"geometry_intersection":flag,"geometry_subdivision":sub}
+
+
+def patch_frozen_flex_gemm():
+    """Process-local compatibility fix for the pinned FlexGEMM backward.
+    Never mutate the shared environment or unfreeze official model weights.
+    """
+    import inspect
+    import textwrap
+    import importlib
+    module=importlib.import_module("flex_gemm.ops.spconv.submanifold_conv3d")
+    cls=module.SubMConv3dFunction
+    source=textwrap.dedent(inspect.getsource(cls._sparse_submanifold_conv_backward))
+    old="grad_weight = grad_weight.reshape(Co, Kw, Kh, Kd, Ci)"
+    if source.count(old)!=4:
+        raise RuntimeError("unexpected FlexGEMM backward implementation; inspect before patching")
+    source=source.replace(old,"grad_weight = grad_weight.reshape(Co, Kw, Kh, Kd, Ci) if grad_weight is not None else None")
+    scope={}
+    exec(compile(source,"<v4_frozen_flex_gemm_backward>","exec"),vars(module),scope)
+    cls._sparse_submanifold_conv_backward=scope["_sparse_submanifold_conv_backward"]
+    # Optional bias can also be absent, but upstream backward dereferences it.
+    source=textwrap.dedent(inspect.getsource(cls.backward))
+    old="if not bias.requires_grad:"
+    if source.count(old)!=1:
+        raise RuntimeError("unexpected FlexGEMM bias backward implementation")
+    source=source.replace(old,"if bias is None or not bias.requires_grad:")
+    scope={}
+    exec(compile(source,"<v4_frozen_flex_gemm_bias>","exec"),vars(module),scope)
+    cls.backward=scope["backward"]
+    # Actual CUDA numerical check: input gradient with frozen weights must
+    # match the same operation with trainable weights. Keep default algorithm.
+    coords=torch.tensor([[0,1,1,1],[0,1,1,2],[0,1,2,1],[0,2,1,1]],device="cuda",dtype=torch.int32)
+    shape=torch.Size([1,32,4,4,4])
+    rng=torch.Generator(device="cuda").manual_seed(410)
+    x=torch.randn(4,32,device="cuda",dtype=torch.float16,generator=rng)
+    w=torch.randn(32,3,3,3,32,device="cuda",dtype=torch.float16,generator=rng)*.02
+    b=torch.zeros(32,device="cuda",dtype=torch.float16)
+    results=[]
+    for frozen in (False,True):
+        a=x.detach().clone().requires_grad_(True)
+        weight=w.detach().clone().requires_grad_(not frozen)
+        bias=b.detach().clone().requires_grad_(not frozen)
+        y,_=module.sparse_submanifold_conv3d(a,coords,shape,weight,bias)
+        g=torch.autograd.grad(y.float().square().mean(),a)[0]
+        assert torch.isfinite(g).all() and g.abs().sum()>0
+        results.append((y.detach(),g.detach()))
+    torch.testing.assert_close(results[0][0],results[1][0],rtol=.005,atol=.0005)
+    torch.testing.assert_close(results[0][1],results[1][1],rtol=.005,atol=.0005)
+    print("V4_FROZEN_FLEX_GEMM_GRADIENT_OK",flush=True)
