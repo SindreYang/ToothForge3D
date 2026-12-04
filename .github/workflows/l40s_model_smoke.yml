@@ -1,0 +1,153 @@
+name: L40S model checkpoint and one-step smoke test
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_model_smoke.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-model-smoke
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 25
+    steps:
+      - name: Strict-load checkpoints and train one real case step
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /home/elos/project/ToothForge3D
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1 ~ /L40S/ {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          export TF_PROJECT=/home/elos/project/ToothForge3D
+          export TF_DB=/home/elos/project/ToothForge3D/datasets/molar6_220.db
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import os,json,hashlib,random,time,traceback
+          from pathlib import Path
+          import numpy as np
+          import torch
+          from sindre.lmdb import Reader
+          from process import DentalCase
+          from tests.audit_ai_conditions import get_geometry,corrected_inputs
+          from tests.run_wide_fdg_500 import WideFDGModel
+          from src.model import LightFDGConfig,create_light_fdg_model
+          from src.utils import CrownFDG,FDGConfig
+          root=Path.cwd();ds=root/"datasets";device=torch.device("cuda:0")
+          torch.set_num_threads(8);torch.cuda.set_device(0)
+          assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)
+          print("DEVICE",torch.cuda.get_device_name(0),"FREE_GIB",round(torch.cuda.mem_get_info(0)[0]/2**30,2))
+          best=torch.load(ds/"best.pt",map_location="cpu",weights_only=False)
+          last=torch.load(ds/"last.pt",map_location="cpu",weights_only=False)
+          state=best["model"]
+          view_weights=[(k,v) for k,v in state.items() if "view_projection" in k and k.endswith("weight") and v.ndim==2]
+          if not view_weights:raise RuntimeError("cannot infer image_dim from checkpoint")
+          image_dim=int(view_weights[0][1].shape[1])
+          margin_points=128
+          cfg=LightFDGConfig()
+          print("MODEL_CONFIG",cfg,"IMAGE_DIM",image_dim,"MARGIN_POINTS",margin_points)
+          base=create_light_fdg_model(image_dim=image_dim,margin_points=margin_points,config=cfg)
+          model=WideFDGModel(base.condition_encoder,cfg).to(device)
+          del base
+          missing,unexpected=model.load_state_dict(best["model"],strict=True)
+          print("BEST_STRICT_LOAD","OK","tensors",len(state),"epoch",best.get("epoch"),"best_epoch",best.get("best_epoch"),"step",best.get("step"),"stage",best.get("stage"))
+          model.load_state_dict(last["model"],strict=True)
+          print("LAST_STRICT_LOAD","OK","epoch",last.get("epoch"),"best_epoch",last.get("best_epoch"),"step",last.get("step"),"stage",last.get("stage"))
+          history=last.get("history",[])
+          for h in history:
+              orig=h.get("original") or h.get("primary") or {}
+              aug=h.get("augmented") or {}
+              print("HISTORY_SUMMARY",h.get("epoch"),"original",{k:orig.get(k) for k in ("decoded","iou","surface_p95_mm","flag_recall","flag_precision","nonmanifold","boundary")},"augmented",{k:aug.get(k) for k in ("decoded","iou","group_mean_iou","group_mean_p95_mm","nonmanifold","boundary")})
+          # Use the checkpoint selected by its own best_score; source file remains untouched.
+          model.load_state_dict(best["model"],strict=True)
+          manifest=json.loads((ds/"augmented_manifest.json").read_text())
+          full=next(r for r in manifest if r["mode"]=="full" and r["split"]=="train" and r["fdi"]==16)
+          sidecar=json.loads((ds/"molar6_220.json").read_text())
+          selected={int(r["source_index"]):int(r["index"]) for r in sidecar["records"]}
+          raw_path=Path(full["path"].replace("/home/sindre/project/ToothForge3D/",str(root)+"/"))
+          if not raw_path.is_file():raise FileNotFoundError(raw_path)
+          with Reader(str(ds/"molar6_220.db")) as reader:
+              raw=reader[selected[int(full["source_index"])]]
+          dental=DentalCase(raw)
+          if dental.target_fdi!=16:raise RuntimeError("selected DB mapping points to wrong FDI")
+          with np.load(raw_path,allow_pickle=False) as z:
+              v=np.asarray(z["vertices"],np.float32)
+              f=np.asarray(z["faces"],np.int64)
+              margin=np.asarray(z["margin"],np.float32)
+              scan=np.asarray(z["scan"],np.float32)
+          print("CASE_INPUT","source_index",full["source_index"],"selected_index",selected[int(full["source_index"])],
+                "fdi",dental.target_fdi,"vertices",v.shape,"faces",f.shape,"margin",margin.shape,"scan",scan.shape)
+          geom_row={**full,"path":str(raw_path)}
+          audit,geom=get_geometry(raw,geom_row)
+          if geom["frame"] is None:raise RuntimeError("chosen case has no scan-derived canonical frame")
+          if scan.ndim!=2 or scan.shape[1]!=6 or not len(scan):raise RuntimeError("case scan points missing")
+          rng=np.random.default_rng(1024)
+          ids=rng.choice(len(scan),4096,replace=len(scan)<4096)
+          scan=scan[ids].copy()
+          cond={"jaw_points":torch.from_numpy(scan)[None],
+                "target_position":torch.tensor([dental.target_position],dtype=torch.long)}
+          fixed,added,detail=corrected_inputs(cond,geom,dental.target_fdi)
+          points=added["jaw_points"][0].numpy().astype(np.float64)
+          labels=added["jaw_labels"][0].numpy()
+          frame=np.asarray(geom["frame"],np.float64);origin=np.asarray(geom["margin"],np.float64).mean(0)
+          canonical_v=((v.astype(np.float64)-origin)@frame).astype(np.float32)
+          canonical_margin=((margin.astype(np.float64)-origin)@frame).astype(np.float32)
+          points[:,:3]=(points[:,:3]-origin)@frame
+          points[:,3:6]=points[:,3:6]@frame
+          converter=CrownFDG(FDGConfig(resolution=cfg.resolution,padding_ratio=cfg.padding_ratio))
+          fdg=converter.get_fdg(canonical_v,f,canonical_margin,cut_closed=False)
+          coords=torch.as_tensor(fdg["coords"],device=device,dtype=torch.long)
+          offsets=torch.as_tensor(fdg["dual_offsets"],device=device,dtype=torch.float32)
+          flags=torch.as_tensor(fdg["intersected"],device=device,dtype=torch.float32)
+          if not len(coords):raise RuntimeError("FDG target is empty")
+          oracle_v,oracle_f=converter.get_mesh(fdg)
+          oracle=converter.get_roundtrip_geometry(canonical_v,f,canonical_margin,oracle_v,oracle_f)
+          print("GEOMETRY_ORACLE",oracle)
+          batch={"view_features":torch.zeros((1,3,4,image_dim),device=device),
+                 "view_mask":torch.zeros((1,3),device=device,dtype=torch.bool),
+                 "view_scale_mm":torch.zeros((1,3),device=device),
+                 "jaw":torch.tensor([dental.jaw],device=device,dtype=torch.long),
+                 "target_position":torch.tensor([dental.target_position],device=device,dtype=torch.long),
+                 "margin_line":torch.as_tensor(canonical_margin,device=device,dtype=torch.float32)[None],
+                 "size":torch.zeros((1,3),device=device),
+                 "size_known":torch.zeros((1,),device=device,dtype=torch.bool),
+                 "jaw_points":torch.as_tensor(points,device=device,dtype=torch.float32)[None],
+                 "jaw_labels":torch.as_tensor(labels,device=device,dtype=torch.long)[None],
+                 "jaw_present":torch.ones((1,),device=device,dtype=torch.bool)}
+          model.train()
+          optimizer=torch.optim.AdamW(model.parameters(),lr=1e-6,weight_decay=0.0)
+          generator=torch.Generator(device=device).manual_seed(20261204)
+          n=min(1024,len(coords))
+          pos=coords[:n]
+          neg=torch.randint(cfg.resolution,(n,3),device=device,generator=generator)
+          query=torch.cat((pos,neg),dim=0)[None]
+          coarse_target=torch.zeros((1,cfg.coarse_resolution,cfg.coarse_resolution,cfg.coarse_resolution),device=device)
+          parent=coords//(cfg.resolution//cfg.coarse_resolution)
+          coarse_target[0,parent[:,0],parent[:,1],parent[:,2]]=1
+          torch.cuda.reset_peak_memory_stats()
+          t0=time.perf_counter()
+          optimizer.zero_grad(set_to_none=True)
+          cache=model.encode(batch)
+          out=model.predict_at_coords(cache,query)
+          fine_target=torch.cat((torch.ones(n,device=device),torch.zeros(n,device=device)))[None]
+          coarse_loss=torch.nn.functional.binary_cross_entropy_with_logits(cache["coarse_logits"].float(),coarse_target)
+          fine_loss=torch.nn.functional.binary_cross_entropy_with_logits(out["fine_logits"].float(),fine_target)
+          flag_loss=torch.nn.functional.binary_cross_entropy_with_logits(out["intersected_logits"][:,:n].float(),flags[:n][None])
+          offset_loss=torch.nn.functional.smooth_l1_loss(out["dual_offsets"][:,:n].float(),offsets[:n][None])
+          loss=coarse_loss+fine_loss+flag_loss+offset_loss
+          if not torch.isfinite(loss):raise FloatingPointError("nonfinite smoke loss")
+          loss.backward()
+          grad_norm=torch.nn.utils.clip_grad_norm_(model.parameters(),1.0,error_if_nonfinite=True)
+          optimizer.step();torch.cuda.synchronize()
+          print("ONE_STEP_OK","loss",float(loss.detach()),"coarse",float(coarse_loss.detach()),"fine",float(fine_loss.detach()),
+                "flags",float(flag_loss.detach()),"offset",float(offset_loss.detach()),"grad_norm",float(grad_norm),
+                "seconds",round(time.perf_counter()-t0,2),"peak_allocated_gib",round(torch.cuda.max_memory_allocated()/2**30,2),
+                "peak_reserved_gib",round(torch.cuda.max_memory_reserved()/2**30,2),"fdg_cells",len(coords),
+                "prep_input",detail)
+          del model,optimizer,cache,out
+          torch.cuda.empty_cache()
+          print("SMOKE_COMPLETE")
+          PY
