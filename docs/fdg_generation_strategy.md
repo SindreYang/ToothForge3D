@@ -73,3 +73,10 @@ ToothForge3D 的核心是端到端 AI 生成高质量开放外冠，而不是研
 ## Encoder-only + Wide MLP 微调
 
 保留原始轻量 PTv3 三阶段 32/64/96 编码器，去掉学习式 decoder；通过 pooling inverse 映射各层特征到原输入顺序，并用 192→32 投影适配现有 MCDG。基础 MLP 改为 161→1024→512→256→128→7；通过 SiLU 正负成对传递原始 logits 初始化旧函数，原有偏移/分类残差保留。PTv3 decoder 移除会改变条件特征，整个模型并非完全等价。继承 stage3 Best，128³、3640 个增强训练条件、双向表面距离监督（固定 GT 连接）不变，100 epoch；新 MLP 和融合投影 3e-4，其余 1e-5。训练 checkpoint 单独保存在 outputs/training/molar6_encoder_wide_v1，网格仅 PLY。加载新版权重前先构建 WideFDGModel 并调用 upgrade_wide_fdg，再 strict load。
+
+
+## Encoder-only 多尺度容量 V2（独立实验）
+
+保持 Encoder-only 三阶段及精确 pooling inverse 对齐，不重新加入学习式 decoder。编码通道从 32/64/96 增至 64/128/256；拼接 448 通道，经两层投影输出逐点 256 维特征；MCDG 全局宽度 512，8 头注意力，同颌聚合 64 tokens。为隔离容量变量，编码深度保持 (1,1,1)，粗网格 32³、24 通道与细网格 128³ 保持不变；Wide MLP 隐层保持 1024/512/256/128，输入从 161 增至 545，输出仍为 7。保留原 Fourier、offset、intersection 残差头和 Loss。局部 token 尚未直接注入 FDG query，独立空间注意力实验另行评估。
+
+V2 不是函数等价的旧权重扩展：先严格检查 Stage 3 checkpoint，再仅迁移形状一致的 grid_stem/backbone/coarse_head；其余新参数重新初始化。旧空间主干学习率 1e-5，新参数 3e-4，新的优化器与独立 checkpoint 目录 molar6_encoder_wide_v2。V1 默认入口、权重与历史输出不改。设置 TF_ENCODER_VARIANT=v2、TF_ENCODER_MANIFEST、TF_ENCODER_SOURCE、TF_PROJECT、TF_DB、TF_RESULTS 可选择新实验；TF_ENCODER_SMOKE=1 仅执行真实训练一步、不覆盖权重。默认完整实验 100 epoch，可显式设置 TF_ENCODER_EPOCHS。L40S 独立验收优先，避免与已有训练争抢 GPU；不得据代码提交宣称精度或训练已通过。
