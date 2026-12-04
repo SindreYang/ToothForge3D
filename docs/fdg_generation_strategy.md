@@ -126,3 +126,10 @@ V4 训练默认 BF16 autocast（支持时），FP32 loss、优化器、敏感几
 ### V4 分辨率上限（用户确认）
 
 最终 FDG 输出每轴最多 256 个体素（256³）；只比较 128³ 与 256³，不引入 512³ 或 1024³。官方 Shape VAE 保持 16 倍空间倍率和 32 通道 raw latent，因此最大 latent 网格为 16³、每个有效坐标 32 维。若容量不足，优先优化条件 token、Transformer 隐层及深度、Latent 监督和稀疏结构预测，不扩大官方 decoder 输入通道，不突破体素上限。现有 128³/256³ 重建实验和 CPU 增强流程保持不变；正式 V4 生成器及训练入口须校验该上限。实际精度仍待重建验收。
+
+
+### V4 直接 Latent 监督拟合
+
+新增 src/v4_latent.py：16³=4096 个固定三维查询、27维 Fourier 位置特征、512维隐藏层、8个轴向 Self Attention + 条件 Cross Attention + FDI 残差调制 block（8头、FFN 2048），逐位置预测有效稀疏结构和 32 维 latent；不使用真实 latent 坐标作为网络输入。采用轴向注意力（X/Y/Z 轮换）代替4096²全局注意力，三个连续 block 具有跨三轴的信息传播路径。Latent head 512→512→256→128→32，官方 decoder 不变。Loss = 平衡结构 BCE + 0.5 Dice + Smooth L1（beta=.1）+ 0.1 Cosine；只在 GT 有效坐标监督特征，不做实体内外 OCC。Latent 使用训练目标逐通道 mean/std（std 最低 .01），送入官方 decoder 前恢复 raw 值。
+
+先执行 tests/train_v4_latent_fit.py，固定选取一个16号训练病例（不是验证病例），使用新 Z-only 坐标，独立生成一组256³ FDG 和官方 posterior-mean latent；记录原生 FDG、真实 latent 解码 oracle、预测 latent 解码三个几何指标及 PLY。真实 VAE encoder/decoder 冻结且训练循环期间移出 GPU，仅训练条件编码器与 Transformer，300 optimizer steps、AdamW lr=3e-4，BF16 autocast（若支持），PTv3 稀疏算子路径暂保 FP32，Loss/优化器 FP32。单病例研究 gate：support IoU>=.95 且标准化 latent MAE<=.15；几何验收单独记录，不代表泛化。fit.pt 仅为拟合测试权重，不覆盖正式 checkpoint，不作为全数据最佳模型。完整200病例训练仍须通过 CPU 增强、官方重建以及独立 latent 缓存验证，训练统计量只使用训练病例的唯一旋转目标，验证病例不参与梯度更新。CI 已安排，尚未实测收敛或显存。
