@@ -105,3 +105,14 @@ V3 通过 TF_ENCODER_VARIANT=v3 选择，独立目录 molar6_encoder_wide_v3。�
 通用模型默认启用 FDICondition：32 个恒牙独立牙位 embedding（不混用上下颌同颌索引）与颌位、象限、牙序、牙型分层 embedding 拼接融合成 512D，并保留独立精确牙位残差。FDI token 同时参与 MCDG 尺寸预测、全局融合与有效条件 tokens。新增 FDIBlockModulation，用于后续 Transformer 每个 block 的独立残差调制；尚未连接尚待实现的 latent predictor。官方 Shape VAE Decoder 保持原始权重和接口，不修改其 latent 维度或引入 FDI 参数。
 
 build_shape_condition_encoder(image_dim=..., dedicated_fdis=None) 默认通用模式；dedicated_fdis=(16,) 等表示专用模型，关闭显式 FDI token、全局直接牙位注入及后续 block 调制；仍校验输入牙位、保留真实颈缘线、点云、尺寸、邻牙标签和相对牙位信息。允许显式选择 (16,26,36,46) 作第一磨牙专用对照，但上下颌形态不同，不能默认认定四个牙位可互换。FDI scope 与 width 保存于 checkpoint extra state，加载时不允许模式或范围不一致。历史 V1/V2/V3 默认 MCDG 行为不变。测试覆盖32个牙位映射、分层 embedding 梯度、专用范围拒绝、显式关闭时严格旁路、MCDG token mask 与几何条件一致性。新模块不代表完整条件生成器已经实现；须实测后再训练。
+
+
+### V4 最新约束：开放冠、仅固定 Z 轴、混合精度
+
+用户确认：开放冠不增加实体内外 OCC（Solid Occupancy）监督，不强制水密化，也不额外增加独立表面 OCC 监督。仅预测官方 Shape VAE Encoder 输出的有效稀疏 latent 坐标与 32 维特征；有效坐标分类是稀疏结构预测，不代表实体内外。水密参考仅为独立辅助实验，不阻塞开放冠训练，不以修补结果替换原始监督。
+
+新数据坐标规范仅固定 Z=normalize(预备体中心-颈缘线中心)，以闭合颈缘弧长加权中心为原点。不使用设计冠、邻牙解剖方向或 PCA 固定 X/Y；构造任意合法右手正交基，训练按确定性随机种子绕 Z 轴增强，训练监督、颈缘、点云及法线统一变换。推理保存正逆变换；坐标和 Latent 缓存必须按新版本重新生成，不能复用旧平面法向 canonical 缓存，也不能直接旋转旧稀疏 latent 代替重新编码。固定 Z 方向依赖完整可用预备体中心，退化或缺失时明确报错，不用 GT 补齐。以上为新版本约束，旧任务和旧权重不覆盖。
+
+V4 训练默认 BF16 autocast（支持时），FP32 loss、优化器、敏感几何与稀疏算子；官方 Shape VAE 保持原 FP16 配置并与上游 autocast 分隔。记录实际使用的精度、各模块回退、finite loss/grad、峰值 allocated/reserved 及整卡显存。旧专项脚本仍为 FP32；V4 latent predictor、Z-only 缓存生成和 BF16 训练入口尚待实现及实测。
+
+数据状态（2026-12-04）：修复后原始 LMDB 220/220 身份匹配，200 train/20 holdout；原始增强清单 4005 条（3640/365），不等于已生成新训练缓存。L40S run 47357212173 因 GPU 忙而超时，canonical/增强缓存及正式训练未完成；独立 MeshFix 133/220 合格，retry run 47358513806 仍有 87 条失败（退化面），不阻塞新开放冠路线。官方 VAE 重建 run 47363217397 尚排队。V4 新坐标及其 latent 缓存尚未生成。
