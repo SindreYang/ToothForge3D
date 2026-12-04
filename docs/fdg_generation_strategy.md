@@ -116,3 +116,8 @@ build_shape_condition_encoder(image_dim=..., dedicated_fdis=None) 默认通用�
 V4 训练默认 BF16 autocast（支持时），FP32 loss、优化器、敏感几何与稀疏算子；官方 Shape VAE 保持原 FP16 配置并与上游 autocast 分隔。记录实际使用的精度、各模块回退、finite loss/grad、峰值 allocated/reserved 及整卡显存。旧专项脚本仍为 FP32；V4 latent predictor、Z-only 缓存生成和 BF16 训练入口尚待实现及实测。
 
 数据状态（2026-12-04）：修复后原始 LMDB 220/220 身份匹配，200 train/20 holdout；原始增强清单 4005 条（3640/365），不等于已生成新训练缓存。L40S run 47357212173 因 GPU 忙而超时，canonical/增强缓存及正式训练未完成；独立 MeshFix 133/220 合格，retry run 47358513806 仍有 87 条失败（退化面），不阻塞新开放冠路线。官方 VAE 重建 run 47363217397 尚排队。V4 新坐标及其 latent 缓存尚未生成。
+
+
+### V4 CPU 数据增强实现
+
+新增 src/z_only_frame.py 与 tests/prepare_v4_z_augmentations.py，使用修复 LMDB、原始/适配 NPZ 身份校验及完整真实预备体中心，仅固定 Z；X/Y 为数值正交基，不代表近远中/颊舌轴。每个原始病例最多四个 roll（训练三个非零角有随机扰动），旋转后的监督冠独立保存，同一 roll 下采样/近裁剪/半侧缺失/上下文随机丢弃/仅预备体/无邻牙标签等条件共享几何目标。颈缘线循环移位，点云 4096×6、至少1024真实预备体点、颈缘128点；不修改原始文件。训练/验证仍按原始病例隔离（3640/365 条条件）。最多880份旋转目标需独立 VAE 编码，不旋转旧 latent。8 CPU workers，不占 GPU，不依赖旧 canonical 缓存或水密修复。输出 outputs/training/v4_z_only_roll4_open_crown_v1/<manifest hash>/inventory.json；不上传真实病例。当前仅提交/调度，等待实际验收。任意 roll 下的局部 X/Y 尺寸不能直接称 MD/BL，显式用户 MD/BL 的方向语义需另行设计；初版关闭显式尺寸输入，不把 GT 尺寸泄漏至条件。
