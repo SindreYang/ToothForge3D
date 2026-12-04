@@ -14,9 +14,13 @@ from tests.prepare_canonical_augmentations import AUG_POLICY
 from tests.molar6_fdg_data import AUG_RUN,save_atomic
 from tests.run_wide_fdg_500 import WideFDGModel,create_light_fdg_model
 from src.encoder_wide_fdg import ARCHITECTURE,upgrade_wide_fdg
+from src.encoder_wide_fdg_v2 import ARCHITECTURE_V2,build_encoder_wide_v2,transfer_stage3_backbone
 from tests.train_canonical_surface_pilot import SurfacePilot
 
-EPOCHS=100
+EPOCHS=int(os.environ.get("TF_ENCODER_EPOCHS", "100"))
+VARIANT=os.environ.get("TF_ENCODER_VARIANT", "v1")
+assert VARIANT in ("v1", "v2")
+if VARIANT == "v2": ARCHITECTURE=ARCHITECTURE_V2
 N=3640
 HEAD_LR=3e-4
 BACKBONE_LR=1e-5
@@ -80,7 +84,7 @@ class EncoderWideTraining(FullOriginals):
 
     def run(self):
         torch.backends.cudnn.benchmark=False
-        manifest=self.project/"outputs/regression/runs"/AUG_RUN/"molar6/augmented_manifest.json"
+        manifest=Path(os.environ.get("TF_ENCODER_MANIFEST",str(self.project/"outputs/regression/runs"/AUG_RUN/"molar6/augmented_manifest.json")))
         digest=hashlib.sha256(manifest.read_bytes()).hexdigest()
         base_root=self.project/"outputs/training/molar6_canonical_original_cache_v1"/digest[:16]
         root=self.project/"outputs/training/molar6_canonical_aug_cache_v1"/digest[:16]
@@ -107,7 +111,7 @@ class EncoderWideTraining(FullOriginals):
         self.cases={"augmented":AugmentedCases(entries,base_entries,digest),
                     "original_holdout":DiskCases(base_entries,POLICY,digest)}
         sample=self.cases[self.mode][bank[0]["group_index"]]["sample"]
-        source=self.project/"outputs/training/molar6_canonical_augmented_v1/best.pt"
+        source=Path(os.environ.get("TF_ENCODER_SOURCE",str(self.project/"outputs/training/molar6_canonical_augmented_v1/best.pt")))
         initial=torch.load(source,map_location="cpu",weights_only=True)
         assert initial["stage"]==3 and initial["epoch"]==initial["best_epoch"]
         assert initial["contract"]["manifest_sha256"]==digest and initial["contract"]["policy"]==AUG_POLICY
@@ -122,17 +126,46 @@ class EncoderWideTraining(FullOriginals):
         torch.manual_seed(1024);torch.cuda.manual_seed_all(1024)
         base_model=create_light_fdg_model(image_dim=sample["view_features"].shape[-1],margin_points=sample["margin_line"].shape[0],config=self.mc)
         model=WideFDGModel(base_model.condition_encoder,self.mc).cuda()
-        model.load_state_dict(initial["model"],strict=True);del initial,base_model
-        model=upgrade_wide_fdg(model)
+        model.load_state_dict(initial["model"],strict=True)
+        if VARIANT == "v2":
+            old_state=initial["model"]
+            del model,base_model
+            model=build_encoder_wide_v2(WideFDGModel,image_dim=sample["view_features"].shape[-1],
+                                        margin_points=sample["margin_line"].shape[0],config=self.mc).cuda()
+            self.mc=model.config
+            migration=transfer_stage3_backbone(model,old_state)
+            self.report["weight_migration"]=migration
+            self.emit({"event":"encoder_v2_initialization",**migration,
+                       "parameters":sum(p.numel() for p in model.parameters())})
+        else:
+            model=upgrade_wide_fdg(model)
+            del base_model
+        del initial
         self.arm="surface";self.gradient_checked=False
         self.surface_gen=torch.Generator(device="cuda")
         torch.cuda.manual_seed_all(1024)
         heads=[];slow=[]
         for name,p in model.named_parameters():
-            (heads if name.startswith(("local_head.","condition_encoder.point_encoder.fusion.")) else slow).append(p)
+            if VARIANT=="v2":
+                (slow if name.startswith(("grid_stem.","backbone.","coarse_head.")) else heads).append(p)
+            else:
+                (heads if name.startswith(("local_head.","condition_encoder.point_encoder.fusion.")) else slow).append(p)
         opt=torch.optim.AdamW([{"params":slow,"lr":BACKBONE_LR},{"params":heads,"lr":HEAD_LR}],weight_decay=.01,betas=(.9,.95))
         gen=torch.Generator(device="cuda")
-        persistent=self.project/"outputs/training/molar6_encoder_wide_v1"
+        if os.environ.get("TF_ENCODER_SMOKE")=="1":
+            model.train();self.activate(self.cases["augmented"][bank[0]["group_index"]])
+            gen.manual_seed(155024);self.surface_gen.manual_seed(850024)
+            torch.cuda.reset_peak_memory_stats()
+            opt.zero_grad(set_to_none=True);loss,terms=self.loss(model,gen)
+            assert bool(torch.isfinite(loss))
+            loss.backward()
+            grad=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+            opt.step()
+            self.emit({"event":"encoder_wide_smoke_ok","architecture":ARCHITECTURE,
+                       "loss":float(loss.detach()),"grad_norm":float(grad),
+                       "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20})
+            return
+        persistent=self.project/"outputs/training"/("molar6_encoder_wide_v2" if VARIANT=="v2" else "molar6_encoder_wide_v1")
         persistent.mkdir(parents=True,exist_ok=True)
         resume=persistent/"last.pt";best_file=persistent/"best.pt"
         contract={"manifest_sha256":digest,"aug_inventory_sha256":hashlib.sha256((root/"inventory.json").read_bytes()).hexdigest(),
@@ -192,8 +225,12 @@ class EncoderWideTraining(FullOriginals):
                    "epochs":EPOCHS,"best_epoch":best_epoch,"research_gate":best[1]})
 
 def main():
-    if os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_NAME")!="runner-toothforge3d-wsl2-rtx4060":
-        raise RuntimeError("requires dedicated 4060 training runner")
+    if os.environ.get("GITHUB_ACTIONS")=="true":
+        if VARIANT=="v2":
+            if torch.cuda.device_count()!=1 or "L40S" not in torch.cuda.get_device_name(0):
+                raise RuntimeError("V2 requires isolated L40S")
+        elif os.environ.get("RUNNER_NAME")!="runner-toothforge3d-wsl2-rtx4060":
+            raise RuntimeError("V1 historical entry requires dedicated 4060 runner")
     exp=EncoderWideTraining(Path(os.environ["TF_PROJECT"]),Path(os.environ["TF_DB"]),Path(os.environ["TF_RESULTS"])/"encoder_wide_training")
     try:exp.run()
     finally:exp.save()
