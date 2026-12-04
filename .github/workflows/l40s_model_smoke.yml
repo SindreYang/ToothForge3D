@@ -19,7 +19,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd /home/elos/project/ToothForge3D
+          project=/home/elos/project/ToothForge3D
+          cd "$project"
+          echo "PROJECT_BEFORE=$(git rev-parse --short HEAD)"
+          git status --short --branch
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "REFUSING_TO_OVERWRITE_DIRTY_PROJECT"
+            exit 1
+          fi
+          remote="$(git remote get-url origin)"
+          case "$remote" in
+            *github.com/SindreYang/ToothForge3D.git|git@github.com:SindreYang/ToothForge3D.git) ;;
+            *) echo "UNEXPECTED_ORIGIN"; exit 1 ;;
+          esac
+          git fetch --no-tags origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          echo "PROJECT_AFTER=$(git rev-parse --short HEAD)"
+          test -f tests/__init__.py
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python - <<'PY'
+          import tests
+          import tests.audit_ai_conditions
+          print("LOCAL_TEST_PACKAGE",tests.__file__)
+          print("LOCAL_TEST_HELPER_IMPORT_OK")
+          PY
           gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1 ~ /L40S/ {print $2}')"
           test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
           export CUDA_VISIBLE_DEVICES="$gpu"
