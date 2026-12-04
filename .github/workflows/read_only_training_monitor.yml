@@ -3,6 +3,10 @@ on:
   push:
     branches:
       - monitor/canonical-training
+  pull_request:
+    branches:
+      - feat/wide-fdg-500-epochs
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   snapshot:
-    if: github.repository == 'SindreYang/ToothForge3D'
+    if: github.repository == 'SindreYang/ToothForge3D' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'monitor/canonical-training'))
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 2
     env:
