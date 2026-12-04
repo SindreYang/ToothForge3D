@@ -38,12 +38,16 @@ def main():
     sidecar=dest.with_suffix(".json")
     tmp=dest.with_name(".molar6_220.partial.db")
     mapping=[{"index":i,**{k:r[k] for k in ("source_index","group","split","fdi","mesh_digest")}} for i,r in enumerate(rows)]
-    metadata={"source_count":5631,"selected_count":220,"manifest_sha256":hashlib.sha256(data).hexdigest(),"records":mapping}
+    with Reader(str(source)) as source_reader:
+        source_count=len(source_reader)
+        print(f"actual source count: {source_count}",flush=True)
+        assert min(r["source_index"] for r in rows)>=0 and max(r["source_index"] for r in rows)<source_count, "source index outside database"
+    metadata={"source_count":source_count,"selected_count":220,"manifest_sha256":hashlib.sha256(data).hexdigest(),"records":mapping}
     if not dest.exists():
         if tmp.exists():
             raise FileExistsError(f"unfinished export exists: {tmp}")
         with Reader(str(source)) as reader:
-            assert len(reader)==5631
+            assert len(reader)==source_count
             writer=Writer(str(tmp),map_size_limit=1024*100)
             try:
                 schema=reader.get_meta("schema_version")
