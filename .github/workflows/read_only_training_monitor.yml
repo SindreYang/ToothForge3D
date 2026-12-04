@@ -20,7 +20,7 @@ concurrency:
 jobs:
   snapshot:
     if: github.repository == 'SindreYang/ToothForge3D' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'monitor/canonical-training'))
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, monitor]
     timeout-minutes: 2
     env:
       LOCAL_PROJECT: ${{ vars.TOOTHFORGE_LOCAL_PROJECT }}

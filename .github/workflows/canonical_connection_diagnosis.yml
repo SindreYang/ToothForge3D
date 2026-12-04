@@ -13,7 +13,7 @@ concurrency:
 jobs:
   diagnose:
     if: github.repository == 'SindreYang/ToothForge3D'
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, monitor]
     timeout-minutes: 30
     env:
       LOCAL_PROJECT: ${{ vars.TOOTHFORGE_LOCAL_PROJECT }}
