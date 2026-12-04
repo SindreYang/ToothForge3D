@@ -26,7 +26,13 @@ def load_official_shape_model(name, *, cache_dir=None):
     expected = "FlexiDualGridVaeEncoder" if name == ENCODER_NAME else "FlexiDualGridVaeDecoder"
     if config["name"] != expected or config["args"]["latent_channels"] != LATENT_CHANNELS:
         raise ValueError("unexpected official model contract")
-    model = getattr(models, expected)(**config["args"])
+    args = dict(config["args"])
+    # The published encoder JSON includes resolution metadata, but the pinned
+    # FlexiDualGridVaeEncoder constructor is resolution independent. The decoder
+    # does accept resolution. Do not silently drop any other unexpected keys.
+    if name == ENCODER_NAME:
+        args.pop("resolution", None)
+    model = getattr(models, expected)(**args)
     model.load_state_dict(load_file(files[1], device="cpu"), strict=True)
     return model.eval().requires_grad_(False)
 
