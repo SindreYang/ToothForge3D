@@ -6,6 +6,7 @@ from torch import nn
 
 MODEL_REPO = "microsoft/TRELLIS.2-4B"
 MODEL_REVISION = "8dd6d2f7837c6dc815b319d07f200418b99b1572"
+ENCODER_CONFIG_REVISION = "8f80e86a6862e1965c4b455b039ee2111cd3e096"
 ENCODER_NAME = "shape_enc_next_dc_f16c32_fp16"
 DECODER_NAME = "shape_dec_next_dc_f16c32_fp16"
 LATENT_CHANNELS = 32
@@ -20,19 +21,16 @@ def load_official_shape_model(name, *, cache_dir=None):
     if name not in (ENCODER_NAME, DECODER_NAME):
         raise ValueError("not a supported shape checkpoint")
     files = [hf_hub_download(MODEL_REPO, f"ckpts/{name}.{ext}",
-                             revision=MODEL_REVISION, cache_dir=cache_dir)
+                             revision=ENCODER_CONFIG_REVISION if name == ENCODER_NAME and ext == "json" else MODEL_REVISION,
+                             cache_dir=cache_dir)
              for ext in ("json", "safetensors")]
     config = json.loads(Path(files[0]).read_text())
     expected = "FlexiDualGridVaeEncoder" if name == ENCODER_NAME else "FlexiDualGridVaeDecoder"
     if config["name"] != expected or config["args"]["latent_channels"] != LATENT_CHANNELS:
         raise ValueError("unexpected official model contract")
-    args = dict(config["args"])
-    # The published encoder JSON includes resolution metadata, but the pinned
-    # FlexiDualGridVaeEncoder constructor is resolution independent. The decoder
-    # does accept resolution. Do not silently drop any other unexpected keys.
-    if name == ENCODER_NAME:
-        args.pop("resolution", None)
-    model = getattr(models, expected)(**args)
+    # Use the upstream corrected encoder config, never silently discard keys.
+    model = getattr(models, expected)(**config["args"])
+    print("SHAPE_MODEL_CONFIG", name, config["args"], flush=True)
     model.load_state_dict(load_file(files[1], device="cpu"), strict=True)
     return model.eval().requires_grad_(False)
 
