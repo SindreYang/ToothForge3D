@@ -1,0 +1,88 @@
+name: V4 width256 controlled latent fit on RTX 4090
+on:
+  push:
+    branches: [experiment/v4-latent-width256-4090]
+    paths:
+      - .github/workflows/rtx4090_v4_latent_fit.yml
+      - src/trellis_shape_vae.py
+      - tests/train_v4_latent_fit.py
+      - src/v4_latent.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rtx4090-v4-latent-fit
+  cancel-in-progress: false
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m py_compile src/v4_latent.py src/trellis_shape_vae.py src/fdi_condition.py src/model.py tests/train_v4_latent_fit.py tests/prepare_v4_z_augmentations.py
+  fit:
+    needs: syntax
+    if: github.repository == 'SindreYang/ToothForge3D' && github.ref == 'refs/heads/experiment/v4-latent-width256-4090'
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 180
+    env:
+      TF_V4_FIT_STEPS: "300"
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      SPARSE_CONV_BACKEND: flex_gemm
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      TF_DB: /home/elos/project/ToothForge3D/datasets/molar6_220_repaired_47305182737_1/molar6_220.db
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned official TRELLIS.2 source and weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-latent-fit-width256-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$TF_RESULTS"
+          export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
+          mkdir -p "$HF_HOME"
+          src="$TF_RESULTS/TRELLIS.2"
+          git init "$src"
+          git -C "$src" remote add origin https://github.com/microsoft/TRELLIS.2.git
+          git -C "$src" -c http.version=HTTP/1.1 fetch --depth=1 origin 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          git -C "$src" checkout --detach FETCH_HEAD
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          "$py" -m py_compile src/v4_latent.py tests/train_v4_latent_fit.py
+          "$py" - <<'PY'
+          from huggingface_hub import hf_hub_download
+          from src.trellis_shape_vae import MODEL_REPO,MODEL_REVISION,ENCODER_NAME,DECODER_NAME
+          for name in (ENCODER_NAME,DECODER_NAME):
+              for ext in ("json","safetensors"):
+                  path=hf_hub_download(MODEL_REPO,f"ckpts/{name}.{ext}",revision=MODEL_REVISION)
+                  print("SHAPE_CHECKPOINT_READY",name,ext,flush=True)
+          PY
+          echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          echo "HF_HOME=$HF_HOME" >> "$GITHUB_ENV"
+          echo "PYTHONPATH=$PYTHONPATH" >> "$GITHUB_ENV"
+      - name: Run real RTX 4090 300-step latent fit and decode
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA GeForce RTX 4090" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
+          flock -w 1800 9
+          for i in $(seq 1 60); do
+            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+            [[ -z "$active" ]] && break
+            echo "RTX4090_BUSY: preserve existing workload"
+            sleep 30
+          done
+          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+          "$py" -c 'import torch, o_voxel, flex_gemm, cumesh, trellis2; print(torch.__version__, torch.cuda.get_device_name(0), flush=True)'
+          "$py" -u -m tests.train_v4_latent_fit
