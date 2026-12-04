@@ -1,0 +1,42 @@
+name: Inspect SindrePy install metadata
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_sindre_metadata.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-sindre-metadata
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 10
+    steps:
+      - name: Inspect package metadata and local wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /home/elos/project/ToothForge3D
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import importlib.metadata as md, importlib.util, sys, pathlib, json
+          print("SINDRE SPEC",importlib.util.find_spec("sindre"))
+          try:
+              d=md.distribution("sindre")
+              print("DIST",d.metadata.get("Name"),d.version,"root",d.locate_file(""))
+              print("FILES",[(str(f),str(d.locate_file(f))) for f in list(d.files or [])[:50]])
+              print("DIRECT_URL",d.read_text("direct_url.json"))
+              print("RECORD",d.read_text("RECORD")[:5000] if d.read_text("RECORD") else None)
+          except Exception as e: print("DIST_ERROR",repr(e))
+          print("PTH FILES")
+          for p in pathlib.Path(sys.prefix,"lib/python3.12/site-packages").glob("*.pth"):
+              print(p, p.read_text(errors="replace")[:1000])
+          PY
+          echo "SINDRE-RELATED WHEELS"
+          find /home/elos/project -maxdepth 7 -type f \( -iname '*sindre*.whl' -o -iname '*sindre*.tar.gz' -o -iname '*sindre*.zip' \) -printf '%p %s bytes\n' 2>/dev/null | head -100 || true
+          echo "TOOTHFORGE REQUIREMENTS AND LOCKS"
+          find . -maxdepth 3 -type f \( -name '*lock*' -o -name 'requirements*.txt' -o -name 'pyproject.toml' \) -print
+          echo "SINDRE EXT PROJECT"
+          git -C /home/elos/project/sindre_ext status --short --branch
