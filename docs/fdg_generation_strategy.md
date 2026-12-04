@@ -98,3 +98,10 @@ V3 通过 TF_ENCODER_VARIANT=v3 选择，独立目录 molar6_encoder_wide_v3。�
 第一阶段：tests/audit_trellis_shape_vae.py 对修复后映射验证过的20个独立保留病例（每个 FDI 5 个）使用原始病例坐标，分别在128³、256³做原生 FDG 与 VAE 重建对比。记录表面 P95、采样最大值、双向颈缘距离、严格开放拓扑、耗时、显存及 latent token 数；输出本机 PLY、NPZ 和 JSON。研究初筛 P95<=0.15 mm、颈缘至表面最大距离<=0.3 mm、双向采样边界 P95<=0.3 mm；拓扑单独统计，不是临床验收。该实验不是 AI 条件生成，不使用验证病例更新权重。缺失依赖或重建失败应明确报告，不能换成自制 decoder。V1/V2/V3 和在途任务保留。
 
 后续架构（待重建证据确认）：PTv3/MCDG 条件 tokens → Conditional Transformer 预测稀疏坐标及每坐标32维 raw shape latent → 官方冻结 Shape VAE Decoder → O-Voxel Mesh。条件预测不得读取设计冠 latent 坐标作为推理输入；训练监督使用原始200个训练病例的离线 latent，保留20个独立验证病例。是否微调官方解码器、是否采用256³以及是否增加稀疏结构预测阶段，根据重建及条件预测效果决定。此提交仅接入官方 VAE 与验证流程，尚未实现条件 latent 生成训练，不得称为完整 V4。
+
+
+### V4 FDI 强条件与专用模型开关
+
+通用模型默认启用 FDICondition：32 个恒牙独立牙位 embedding（不混用上下颌同颌索引）与颌位、象限、牙序、牙型分层 embedding 拼接融合成 512D，并保留独立精确牙位残差。FDI token 同时参与 MCDG 尺寸预测、全局融合与有效条件 tokens。新增 FDIBlockModulation，用于后续 Transformer 每个 block 的独立残差调制；尚未连接尚待实现的 latent predictor。官方 Shape VAE Decoder 保持原始权重和接口，不修改其 latent 维度或引入 FDI 参数。
+
+build_shape_condition_encoder(image_dim=..., dedicated_fdis=None) 默认通用模式；dedicated_fdis=(16,) 等表示专用模型，关闭显式 FDI token、全局直接牙位注入及后续 block 调制；仍校验输入牙位、保留真实颈缘线、点云、尺寸、邻牙标签和相对牙位信息。允许显式选择 (16,26,36,46) 作第一磨牙专用对照，但上下颌形态不同，不能默认认定四个牙位可互换。FDI scope 与 width 保存于 checkpoint extra state，加载时不允许模式或范围不一致。历史 V1/V2/V3 默认 MCDG 行为不变。测试覆盖32个牙位映射、分层 embedding 梯度、专用范围拒绝、显式关闭时严格旁路、MCDG token mask 与几何条件一致性。新模块不代表完整条件生成器已经实现；须实测后再训练。
