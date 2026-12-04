@@ -14,7 +14,8 @@ import torch
 import torch.nn.functional as F
 from tests.finetune_canonical_precision import PrecisionPilot
 from tests.prepare_canonical_full import POLICY,FDIS
-from tests.molar6_fdg_data import AUG_RUN,save_atomic
+from tests.molar6_fdg_data import save_atomic
+from tests.canonical_data_paths import get_manifest_path
 from tests.run_wide_fdg_500 import WideFDGModel,create_light_fdg_model,CrownFDGLoss
 
 EPOCHS=50
@@ -71,7 +72,7 @@ class FullOriginals(PrecisionPilot):
 
     def run(self):
         torch.backends.cudnn.benchmark=False
-        manifest=self.project/"outputs/regression/runs"/AUG_RUN/"molar6/augmented_manifest.json"
+        manifest=get_manifest_path(self.project)
         digest=hashlib.sha256(manifest.read_bytes()).hexdigest()
         root=self.project/"outputs/training/molar6_canonical_original_cache_v1"/digest[:16]
         inv=json.loads((root/"inventory.json").read_text())

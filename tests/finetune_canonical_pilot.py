@@ -21,7 +21,7 @@ from tests.compare_wide_fdg_checkpoints import read_checkpoint,write_mesh,write_
 
 class CanonicalPilot(Pilot):
     def prepare_pair(self,e,raw,row):
-        original=load_molar6_case(self,e,evaluation=True)
+        original=e if "sample" in e else load_molar6_case(self,e,evaluation=True)
         self.activate(original)
         audit,geom=get_geometry(raw,row)
         frame=geom["frame"]
