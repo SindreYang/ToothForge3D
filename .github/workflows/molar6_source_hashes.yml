@@ -1,0 +1,46 @@
+name: Verify molar6 transfer hashes from source machine
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/molar6_source_hashes.yml
+permissions:
+  contents: read
+concurrency:
+  group: molar6-source-hashes
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: [self-hosted, Linux, X64, monitor]
+    timeout-minutes: 10
+    steps:
+      - name: Compare source machine hashes to L40S transfer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = runner-toothforge3d-wsl2-rtx4060-02
+          cd /home/sindre/project/ToothForge3D
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          expected={
+            "datasets/molar6_220.db":"7c772d11fa5fa3984b734f37ce5337cbd1dc0367d2bc228124a46e670b095af3",
+            "datasets/molar6_220.json":"ceb1ec0332da439c42893f1a933b0665d887949aa27af459f415043026ff26e7",
+            "datasets/augmented_manifest.json":"58647014ce10d0fa33fb1486cea7933b05b471996c126fc639345d27cfba2126",
+            "datasets/best.pt":"be6bde09c24a93eb3455065f34732e567846398c3264096c9f4f2f6f845ec6fc",
+            "datasets/last.pt":"10dd63cb027d98945b20b711ffaa501686ee65a60369fdc463955ca2ba6854ac",
+            "datasets/molar6_220.tar.gz":"7a1febcaf4f3c68bfae511e91a0df561a2ae2e2fae6089117b2736df1a40b51f",
+            "datasets/first_record.json":"646a58e3efb857240a97746e3c20198e0e73424b2852bc581082ab802943b44b",
+          }
+          failed=[]
+          for name,want in expected.items():
+              p=Path(name)
+              if not p.is_file():
+                  print("MISSING",name);failed.append(name);continue
+              h=hashlib.sha256(p.read_bytes()).hexdigest()
+              ok=h==want
+              print("MATCH" if ok else "MISMATCH",name,p.stat().st_size,h)
+              if not ok:failed.append(name)
+          if failed:raise SystemExit("source hash mismatch or missing: "+", ".join(failed))
+          print("ALL_SOURCE_HASHES_MATCH")
+          PY
