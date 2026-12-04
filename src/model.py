@@ -47,6 +47,7 @@ class MCDGConditionEncoder(nn.Module):
         view_tokens: int = 16,
         jaw_tokens: int = 32,
         point_encoder: nn.Module | None = None,
+        target_condition: nn.Module | None = None,
     ):
         super().__init__()
         if min(image_dim, hidden_dim, point_dim, num_heads, frequencies,
@@ -59,6 +60,7 @@ class MCDGConditionEncoder(nn.Module):
         self.hidden_dim = hidden_dim
         self.margin_points = margin_points
         self.point_encoder = point_encoder
+        self.target_condition = target_condition
 
         # 三视图共享图像投影和重采样权重，但每个视角保留独立的局部 tokens。
         self.view_projection = MLP(width=image_dim, output_width=hidden_dim)
@@ -220,6 +222,11 @@ class MCDGConditionEncoder(nn.Module):
             + self.tooth_type_embedding(tooth_type)
             + self.side_embedding(is_left.long())
         )
+        target_mask = torch.ones_like(jaw, dtype=torch.bool)
+        if self.target_condition is not None:
+            target_token, target_mask = self.target_condition(jaw, target_position)
+            if target_token.shape != (batch_size, self.hidden_dim) or target_mask.shape != (batch_size,):
+                raise ValueError("invalid target condition contract")
         previous = torch.roll(margin_line, 1, dims=1)
         following = torch.roll(margin_line, -1, dims=1)
         tangent = F.normalize(following - previous, dim=-1, eps=1e-8)
@@ -334,7 +341,8 @@ class MCDGConditionEncoder(nn.Module):
             batch_size, 2 + margin_tokens.shape[1],
             dtype=torch.bool, device=view_features.device,
         )
-        return {
+        fixed_mask[:, 0] = target_mask
+        result = {
             "tokens": tokens,
             "mask": torch.cat((view_token_mask, fixed_mask, jaw_token_mask), dim=1),
             "global_condition": global_condition,
@@ -342,6 +350,9 @@ class MCDGConditionEncoder(nn.Module):
             "effective_size": effective_size,
             "size_known": size_known,
         }
+        if self.target_condition is not None:
+            result.update(fdi_condition=target_token, fdi_enabled=target_mask)
+        return result
 
 
 @dataclass(frozen=True)
