@@ -77,6 +77,34 @@ jobs:
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
           conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          # Install only the native dependency into an isolated, reusable CPU stage site.
+          # Never replace packages in the shared ai training environment.
+          native="$TF_PROJECT/dependencies/sindre-bind-2.0.0-cp312"
+          mkdir -p "$TF_PROJECT/dependencies"
+          exec 8>"$TF_PROJECT/dependencies/.meshfix-install.lock"
+          flock -w 300 8
+          if [[ ! -f "$native/.verified" ]]; then
+            staging="$(mktemp -d "$TF_PROJECT/dependencies/.meshfix-XXXXXX")"
+            trap 'rm -rf "$staging"' EXIT
+            "$conda_exe" run --no-capture-output -n ai python -m pip --isolated install --only-binary=:all: --no-deps --index-url https://pypi.org/simple --target "$staging" 'sindre-bind==2.0.0'
+            PYTHONPATH="$staging" "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import numpy as np
+          from sindre_bind.geometry.meshfix import mesh_fix
+          from sindre.utils3d import fix_mesh_by_sindrebind
+          v=np.array([[0,0,0],[1,0,0],[0,1,0],[0,0,1]],dtype=float)
+          f=np.array([[0,2,1],[0,1,3],[1,2,3],[2,0,3]],dtype=np.int64)
+          rv,rf=fix_mesh_by_sindrebind(v,f)
+          assert len(rv)>0 and len(rf)>0
+          print("MESHFIX_NATIVE_SMOKE_OK")
+          PY
+            touch "$staging/.verified"
+            test ! -e "$native"
+            mv "$staging" "$native"
+            trap - EXIT
+          fi
+          flock -u 8
+          export PYTHONPATH="$native${PYTHONPATH:+:$PYTHONPATH}"
+          "$conda_exe" run --no-capture-output -n ai python -u -c 'from sindre_bind.geometry.meshfix import mesh_fix; print("MESHFIX_NATIVE_IMPORT_OK")'
           "$conda_exe" run --no-capture-output -n ai python -u -m tests.prepare_watertight_aux
       - name: GPU-isolated canonical preparation and geometry oracle
         shell: bash
