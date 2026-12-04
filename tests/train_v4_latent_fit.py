@@ -6,6 +6,8 @@ from pathlib import Path
 from time import perf_counter
 import numpy as np
 import torch
+from src.v4_direct_geometry import prepare_geometry, geometry_loss
+from torch.nn import functional as F
 from src.utils import CrownFDG,FDGConfig
 from src.v4_latent import LatentGenerator,ARCHITECTURE,RESOLUTION,make_targets,supervised_loss,metrics
 from src.trellis_shape_vae import OfficialShapeVAE,MODEL_REVISION
@@ -54,7 +56,7 @@ def load_one_training_case(project,db,out):
 
 
 def main():
-    assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)
+    assert torch.cuda.device_count()==1 and "RTX 4090" in torch.cuda.get_device_name(0)
     project=Path(os.environ["TF_PROJECT"]);db=Path(os.environ["TF_DB"])
     out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
     steps=int(os.environ.get("TF_V4_FIT_STEPS","300"))
@@ -63,7 +65,7 @@ def main():
     torch.set_float32_matmul_precision("high")
     amp=torch.cuda.is_bf16_supported()
     report={"architecture":ARCHITECTURE,"model_revision":MODEL_REVISION,"resolution":RESOLUTION,
-            "experiment":"single_training_case_fit","steps":steps,"amp":"bf16" if amp else "fp32",
+            "experiment":"single_training_case_geometry_direct","latent_supervision":False,"gpu":torch.cuda.get_device_name(0),"steps":steps,"amp":"bf16" if amp else "fp32",
             "history":[],"complete":False,"errors":[]}
     def save():save_json(out/"report.json",report)
     try:
@@ -95,7 +97,14 @@ def main():
         print("V4_FIT_ORACLE",json.dumps(report["vae_oracle"]),flush=True)
         # The VAE is not used in backpropagation and does not occupy GPU memory
         # during the optimization loop.
-        vae.cpu();torch.cuda.empty_cache()
+        vae.encoder.cpu()
+        decoder=vae.decoder.eval().requires_grad_(False)
+        decoder.set_resolution(RESOLUTION)
+        # Checkpoint frozen decoder blocks to reduce activation memory.
+        for block in decoder.modules():
+            if hasattr(block,"use_checkpoint"):block.use_checkpoint=True
+        geometry=prepare_geometry(fdg,support)
+        torch.cuda.empty_cache()
         model=LatentGenerator().cuda().train()
         # PTv3 sparse convolution remains FP32 until its BF16 path passes
         # numerical acceptance. All other supported operations use autocast.
@@ -113,7 +122,18 @@ def main():
             opt.zero_grad(set_to_none=True)
             with torch.autocast(device_type="cuda",dtype=torch.bfloat16,enabled=amp):
                 logits,pred=model(batch)
-            loss,terms=supervised_loss(logits,pred,support,target,mean,std)
+            logits=logits.float()
+            bce=.5*(F.softplus(-logits[support]).mean()+F.softplus(logits[~support]).mean())
+            prob=logits.sigmoid()
+            dice=1-(2*(prob*support).sum()+1)/(prob.sum()+support.sum()+1)
+            direct,terms=geometry_loss(decoder,pred,mean,std,geometry)
+            loss=bce+.5*dice+direct
+            terms.update(support_bce=bce,support_dice=dice)
+            if step==1:
+                g=torch.autograd.grad(direct,pred,retain_graph=True)[0]
+                assert torch.isfinite(g).all() and g.abs().sum()>0,"geometry gradients do not reach latent prediction"
+                report["geometry_gradient_norm"]=float(g.float().norm());save()
+                print("V4_GEOMETRY_GRADIENT_OK",report["geometry_gradient_norm"],flush=True)
             assert bool(torch.isfinite(loss)),"nonfinite loss"
             loss.backward()
             grad=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
@@ -135,16 +155,15 @@ def main():
         # Save model and fit metrics before independent mesh decoding, so a
         # decoder error cannot erase the evidence of latent fitting.
         tmp=out/"fit.tmp"
-        torch.save(dict(model=model.state_dict(),architecture=ARCHITECTURE,steps=steps,
+        torch.save(dict(model=model.state_dict(),architecture=ARCHITECTURE,latent_supervision=False,steps=steps,
                         latent_mean=mean.cpu(),latent_std=std.cpu(),resolution=RESOLUTION,
                         model_revision=MODEL_REVISION,manifest_sha256=digest,
                         case_source_index=entry["source_index"],pilot_only=True),tmp)
         tmp.replace(out/"fit.pt")
         np.savez_compressed(out/"predicted_latent.npz",coords=pc.cpu().numpy(),features=pf.cpu().numpy())
         save()
-        del model,opt,logits,pred,point,original,fp32_points
+        del model,opt,logits,pred,point,original,fp32_points,geometry,g,direct,terms,loss
         torch.cuda.empty_cache()
-        vae.cuda()
         dv,df=vae.decode_latent(pc,pf,resolution=RESOLUTION,
                                 center_mm=fdg["center_mm"],scale_mm=fdg["scale_mm"])
         write_ply(out/"fitted_crown.ply",dv.cpu().numpy(),df.cpu().numpy())
@@ -154,7 +173,8 @@ def main():
                                         and report["fit_metrics"]["latent_normalized_mae"]<=.15)
         report["complete"]=True;save()
         print("V4_FIT_COMPLETE",json.dumps({k:v for k,v in report.items() if k!="history"},allow_nan=False),flush=True)
-        if not report["latent_fit_gate"]:raise RuntimeError("single-case fit gate not reached")
+        # Latent MAE is evaluation-only in the geometry arm; do not gate it on matching the teacher code.
+        if report["fit_metrics"]["support_iou"]<.95:raise RuntimeError("single-case sparse support gate not reached")
     except Exception as exc:
         report["errors"].append(str(exc));save();raise
 
