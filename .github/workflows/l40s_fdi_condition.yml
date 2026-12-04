@@ -1,0 +1,29 @@
+name: V4 FDI condition acceptance
+on:
+  push:
+    branches: [feat/wide-fdg-500-epochs]
+    paths:
+      - .github/workflows/l40s_fdi_condition.yml
+      - src/fdi_condition.py
+      - tests/test_fdi_condition.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cpu:
+    if: github.repository == 'SindreYang/ToothForge3D' && github.ref == 'refs/heads/feat/wide-fdg-500-epochs'
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 15
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -m pytest -q tests/test_fdi_condition.py tests/test_mcdg.py
