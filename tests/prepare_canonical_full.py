@@ -71,8 +71,11 @@ class FullPreparation(CanonicalPilot):
 
         source_map = get_source_index_map(self.source)
         inventory = []
+        limit = int(os.environ.get("TF_LIMIT_CASES", "0"))
         with Reader(str(self.source)) as reader:
             for gi, (group, rows) in enumerate(sorted(groups.items())):
+                if limit and gi >= limit:
+                    break
                 full, = [r for r in rows if r["mode"] == "full"]
                 assert all(
                     r["path"] == full["path"]
@@ -192,7 +195,7 @@ class FullPreparation(CanonicalPilot):
                 self.save()
 
         counts = Counter(r["split"] for r in inventory)
-        complete = counts == Counter(train=200, holdout=20) and not self.report["errors"]
+        complete = (not limit) and counts == Counter(train=200, holdout=20) and not self.report["errors"]
         result = {
             "policy": POLICY,
             "manifest_sha256": digest,
@@ -223,12 +226,15 @@ class FullPreparation(CanonicalPilot):
             "training": False,
             "stage2_authorized": False,
         })
+        if limit:
+            self.emit({"event": "canonical_full_smoke_limited", "prepared": len(inventory), "limit": limit, "complete": False})
+            return
         if not complete:
             raise RuntimeError("canonical full original preprocessing gate failed")
 
 
 def main():
-    exp = CanonicalPilot(
+    exp = FullPreparation(
         Path(os.environ["TF_PROJECT"]),
         Path(os.environ["TF_DB"]),
         Path(os.environ["TF_RESULTS"]) / "canonical_full_preparation",

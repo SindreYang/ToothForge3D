@@ -17,7 +17,8 @@ from scipy.spatial import cKDTree
 from sindre.lmdb import Reader
 from sindre.utils3d.sindremesh import SindreMesh
 from tests.audit_ai_conditions import get_geometry
-from tests.molar6_fdg_data import SOURCE,AUG_RUN,save_atomic
+from tests.molar6_fdg_data import save_atomic
+from tests.canonical_data_paths import get_manifest_path, get_source_index_map, resolve_db_index
 from tests.prepare_canonical_full import POLICY,FDIS
 from tests.train_canonical_full_originals import FullOriginals
 
