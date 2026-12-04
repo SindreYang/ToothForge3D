@@ -55,6 +55,7 @@ jobs:
           gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1 ~ /L40S/ {print $2}')"
           test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
           export CUDA_VISIBLE_DEVICES="$gpu"
+          export CUDA_LAUNCH_BLOCKING=1
           export TF_PROJECT=/home/elos/project/ToothForge3D
           export TF_DB=/home/elos/project/ToothForge3D/datasets/molar6_220.db
           conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
@@ -136,9 +137,7 @@ jobs:
           offsets=torch.as_tensor(fdg["dual_offsets"],device=device,dtype=torch.float32)
           flags=torch.as_tensor(fdg["intersected"],device=device,dtype=torch.float32)
           if not len(coords):raise RuntimeError("FDG target is empty")
-          oracle_v,oracle_f=converter.get_mesh(fdg)
-          oracle=converter.get_roundtrip_geometry(canonical_v,f,canonical_margin,oracle_v,oracle_f)
-          print("GEOMETRY_ORACLE",oracle)
+          print("FDG_TARGET","cells",len(coords),"offset_shape",tuple(offsets.shape),"flag_shape",tuple(flags.shape))
           batch={"view_features":torch.zeros((1,3,4,image_dim),device=device),
                  "view_mask":torch.zeros((1,3),device=device,dtype=torch.bool),
                  "view_scale_mm":torch.zeros((1,3),device=device),
@@ -182,5 +181,18 @@ jobs:
                 "prep_input",detail)
           del model,optimizer,cache,out
           torch.cuda.empty_cache()
+          import o_voxel
+          from o_voxel.convert import flexible_dual_grid_to_mesh
+          print("OVOXEL_PACKAGE",o_voxel.__file__)
+          print("OVOXEL_MODULE",flexible_dual_grid_to_mesh.__module__)
+          print("TORCH_ARCH_LIST",torch.cuda.get_arch_list(),"DEVICE_CAPABILITY",torch.cuda.get_device_capability(0))
+          print("TORCH_INT_ADD",torch.tensor([1],device=device,dtype=torch.int32)+torch.tensor([2],device=device,dtype=torch.int32))
+          print("OVOXEL_SHARED_OBJECTS",[(str(p),p.stat().st_size) for p in Path(o_voxel.__file__).parent.rglob("*.so")])
+          try:
+              converter.get_mesh(fdg)
+              torch.cuda.synchronize()
+              print("OVOXEL_DECODE_OK")
+          except Exception as exc:
+              print("OVOXEL_DECODE_FAIL",type(exc).__name__,repr(exc))
           print("SMOKE_COMPLETE")
           PY
