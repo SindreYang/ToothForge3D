@@ -150,3 +150,8 @@ V4 训练默认 BF16 autocast（支持时），FP32 loss、优化器、敏感几
 ### 2026-12-05 最新数据验收及 VAE 兼容修复
 
 CPU 增强 run 47371420352 已通过，日志 V4_AUG_SUMMARY {'train': 3640, 'val': 365} targets 880 errors []。4005/4005 条条件、880 个 Z-only 旋转监督目标生成完成，原病例仍按训练/验证隔离；尚不代表全部 VAE latent 已编码。RTX4090 B run 47371409830 在官方模型初始化阶段失败：官方 encoder JSON 含 resolution 元数据，而固定源码的 FlexiDualGridVaeEncoder 构造函数不接收该参数。两分支均修复，仅在 Encoder 端移除 resolution 元数据，Decoder 保留分辨率参数，其余未知参数及权重严格校验；不改变官方权重。B 修复提交 32d06fd，A 修复提交 02a81fe。A 原任务 47371401792 仍处执行阶段，日志暂不可获取；新提交触发修复后的 CI，未确认任何 optimizer step 或 Loss。待实际运行验证兼容修复，不宣称训练成功。
+
+
+### VAE 官方配置版本修订
+
+RTX4090 run 47372451395 第二次初始化失败，错误为 FlexiDualGridVaeEncoder 不接收 up_block_type；旧固定版本的 encoder JSON 并非正确的构造契约。核对微软 Hugging Face 官方 Encoder 配置及 2025-12-23 修正提交 8f80e86a6862e1965c4b455b039ee2111cd3e096，使用该固定 revision 的 encoder JSON（down_block_type 为 SparseResBlockS2C3d），其余权重和 decoder JSON 保持原 revision，仍 strict load；不继续靠逐项删除未知参数绕过错误。A 提交 8b7d400，B 提交 837f8e3，已触发新一轮 CI，尚未验证实际加载、梯度与训练。4005条增强条件与880个目标已完成，独立 latent 缓存待生成。
