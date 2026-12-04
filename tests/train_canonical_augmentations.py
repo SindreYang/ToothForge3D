@@ -135,6 +135,20 @@ class AugmentedTraining(FullOriginals):
             (heads if name.startswith(("coarse_head.","local_head.","class_capacity.","offset_fourier.","offset_capacity.")) else slow).append(p)
         opt=torch.optim.AdamW([{"params":slow,"lr":BACKBONE_LR},{"params":heads,"lr":HEAD_LR}],weight_decay=.01,betas=(.9,.95))
         gen=torch.Generator(device="cuda")
+        if os.environ.get("TF_TRAIN_SMOKE")=="1":
+            model.train()
+            gen.manual_seed(155024)
+            self.activate(self.cases["augmented"][bank[0]["group_index"]])
+            opt.zero_grad(set_to_none=True)
+            loss,terms=self.loss(model,gen)
+            assert bool(torch.isfinite(loss))
+            loss.backward()
+            grad=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+            opt.step()
+            torch.cuda.synchronize()
+            self.emit({"event":"repaired_train_smoke_ok","loss":float(loss.detach()),"gradient_norm":float(grad),
+                       "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,"checkpoint_written":False})
+            return
         persistent=self.project/"outputs/training"/("molar6_repaired_continuation_v1" if continuation else "molar6_canonical_augmented_v1")
         persistent.mkdir(parents=True,exist_ok=True)
         resume=persistent/"last.pt";best_file=persistent/"best.pt"
