@@ -66,12 +66,30 @@ def loss_views(pred,gt):
     a,d,n,m=pred;ga,gd,gn,gm=gt
     mask=F.l1_loss(a,ga)
     both=m&gm
-    if not both.any():raise RuntimeError("no overlapping rendered surface")
-    depth=F.smooth_l1_loss(d[both],gd[both],beta=.01)
-    # Official O-Voxel raw winding may be inconsistent. Compare unsigned
-    # normal direction to avoid contradictory orientation targets.
-    normal=(1-(n[both]*gn[both]).sum(-1).abs().clamp(max=1)).mean()
+    # No matched pixels: depth/normal are undefined, not a fatal error.
+    # Preserve silhouette and structural supervision; explicitly count the event.
+    if both.any():
+        depth=F.smooth_l1_loss(d[both],gd[both],beta=.01)
+        normal=(1-(n[both]*gn[both]).sum(-1).abs().clamp(max=1)).mean()
+    else:
+        depth=d.sum()*0.
+        normal=n.sum()*0.
     return mask+10*depth+normal,{"view_mask":mask,"view_depth":depth,"view_normal":normal}
+
+def check_empty_overlap():
+    a=torch.tensor([.2,.7],requires_grad=True)
+    d=torch.tensor([1.,2.],requires_grad=True)
+    n=torch.tensor([[1.,0.,0.],[0.,1.,0.]],requires_grad=True)
+    m=torch.tensor([True,False])
+    ga=torch.tensor([0.,1.]);gd=torch.tensor([1.,2.]);gn=n.detach()
+    value,parts=loss_views((a,d,n,m),(ga,gd,gn,~m))
+    grads=torch.autograd.grad(value,(a,d,n))
+    assert torch.isfinite(value) and parts["view_depth"].item()==0 and parts["view_normal"].item()==0
+    assert grads[0].abs().sum()>0 and grads[1].abs().sum()==0 and grads[2].abs().sum()==0
+    value,parts=loss_views((a,d,n,m),(ga,gd+0.1,gn,m))
+    torch.testing.assert_close(parts["view_depth"],F.smooth_l1_loss(d[m],(gd+0.1)[m],beta=.01))
+    assert torch.isfinite(value)
+    print("B2_EMPTY_OVERLAP_POLICY_OK",flush=True)
 
 def free_mesh(model,decoder,logits,pred,mean,std,index):
     from trellis2.modules.sparse import SparseTensor
@@ -107,6 +125,7 @@ def main():
     project=Path(os.environ["TF_PROJECT"]);out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
     assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)
     assert CHUNK==16 and not ORIGINAL
+    check_empty_overlap()
     steps=5000;mode="views"
     source=project/"outputs/regression/runs/v4-b2-views-47526659917-1/views"
     source_report=json.loads((source/"report.json").read_text())
@@ -159,6 +178,7 @@ def main():
     model.load_state_dict(resumed["model"],strict=True)
     opt.load_state_dict(resumed["optimizer"])
     assert opt.state and max(int(v["step"].item()) for v in opt.state.values() if "step" in v)==start, "optimizer step mismatch"
+    no_overlap=int(resumed.get("no_overlap_conditions",0));all_missing_streak=0
     if "rng" in resumed:
         random.setstate(resumed["rng"]["python"]);np.random.set_state(resumed["rng"]["numpy"]);torch.set_rng_state(resumed["rng"]["torch"]);torch.cuda.set_rng_state(resumed["rng"]["cuda"])
     report["history"]=[x for x in report["history"] if x["step"]<=start]
@@ -186,7 +206,8 @@ def main():
             folder=out/f"step_{step:04d}";folder.mkdir(exist_ok=True)
             write_ply(folder/"predicted.ply",dv.cpu().numpy(),df.cpu().numpy())
             with torch.no_grad():imgs=render((dv-center)/scale,df,cam,False);lv,terms=loss_views(imgs,gt)
-            images(folder/"views",imgs);x["view_metrics"]={k:float(w) for k,w in terms.items()}
+            images(folder/"views",imgs);x["view_overlap_pixels"]=int((imgs[3]&gt[3]).sum())
+            x["view_metrics"]={k:(float(w) if k=="view_mask" or x["view_overlap_pixels"] else None) for k,w in terms.items()}
         except Exception as e:x["decode_error"]=str(e)
         report["history"].append(x);save();print("B2_FIT",json.dumps(x,allow_nan=False),flush=True)
     if not report["history"]:inspect(start)
@@ -199,15 +220,22 @@ def main():
         geo,parts=geometry_batch(decoder,pred,mean,std,ts,support)
         loss=base+geo;terms.update(parts)
         if mode=="views":
-            parts_list=[]
+            parts_list=[];valid_count=0
             for index in ((step-1)%4,4+(step+1)%4):
                 vv,ff=free_mesh(model,decoder,logits,pred,mean,std,index)
                 imgs=render_fast(vv,ff,cam,True)
+                overlap=int((imgs[3]&gt[3]).sum())
+                valid_count+=int(overlap>0)
+                if overlap==0:
+                    no_overlap+=1
+                    print("B2_NO_OVERLAP",step,index,"count",no_overlap,flush=True)
                 _,parts=loss_views(imgs,gt);parts_list.append(parts)
+            all_missing_streak=all_missing_streak+1 if valid_count==0 else 0
+            assert all_missing_streak<25,"persistent missing overlap in both supervised conditions"
             vt={name:torch.stack([p[name] for p in parts_list]).mean() for name in parts_list[0]}
             view=vt["view_mask"]+10*vt["view_depth"]+vt["view_normal"]
             loss=loss+view;terms.update(vt)
-            if step==start+1:
+            if "view_gradient_norms" not in report and valid_count>0:
                 grads={}
                 for name,term in vt.items():
                     g=torch.autograd.grad(term,pred,retain_graph=True)[0]
@@ -219,11 +247,11 @@ def main():
         loss.backward();torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True);opt.step()
         torch.cuda.synchronize();timings.append(time.perf_counter()-started)
         if step==start+1 or step%25==0 or step==steps:
-            report["latest"]={"step":step,"loss":float(loss.detach()),**{k:float(w.detach()) for k,w in terms.items()},"peak_mib":torch.cuda.max_memory_allocated()/2**20,"reserved_mib":torch.cuda.max_memory_reserved()/2**20,"mean_step_seconds":float(np.mean(timings[-25:])),"samples_per_second":8/float(np.mean(timings[-25:]))};save()
+            report["latest"]={"step":step,"loss":float(loss.detach()),**{k:float(w.detach()) for k,w in terms.items()},"peak_mib":torch.cuda.max_memory_allocated()/2**20,"reserved_mib":torch.cuda.max_memory_reserved()/2**20,"mean_step_seconds":float(np.mean(timings[-25:])),"samples_per_second":8/float(np.mean(timings[-25:])),"no_overlap_conditions":no_overlap,"valid_rendered_conditions":valid_count};save()
             print("B2_PROGRESS",json.dumps(report["latest"]),flush=True)
-        if step%500==0 or step==steps:
-            inspect(step)
-            save_checkpoint(out/"last.pt",{"model":model.state_dict(),"step":step,"optimizer":opt.state_dict(),"latent_mean":mean.cpu(),"latent_std":std.cpu(),"mode":mode,"batch":8,"manifest_sha256":digest,"rng":{"python":random.getstate(),"numpy":np.random.get_state(),"torch":torch.get_rng_state(),"cuda":torch.cuda.get_rng_state()}})
+        if step%500==0 or step==steps:inspect(step)
+        if step%100==0 or step==steps:
+            save_checkpoint(out/"last.pt",{"model":model.state_dict(),"step":step,"optimizer":opt.state_dict(),"latent_mean":mean.cpu(),"latent_std":std.cpu(),"mode":mode,"batch":8,"manifest_sha256":digest,"no_overlap_conditions":no_overlap,"rng":{"python":random.getstate(),"numpy":np.random.get_state(),"torch":torch.get_rng_state(),"cuda":torch.cuda.get_rng_state()}})
     report["complete"]=True;report["phase"]="complete";save()
     print("B2_COMPLETE",mode,json.dumps(report["history"][-1]),flush=True)
 
