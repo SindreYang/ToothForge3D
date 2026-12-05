@@ -231,3 +231,8 @@ A run 47484779297 job 145592548001 success；UTC 08:40:46 日志 V4_FULL50_COMPL
 
 
 B/C中途状态（2026-12-05 11:36 UTC，只读快照47507840201 job145659506662）：原run47505930994两job被取消，B完整41轮、第42轮500步；C完整28轮、第29轮300步。日志仅记录operation was canceled，未确认取消来源。两组report.errors为空且last.pt/best.pt存在，起始权重均为原B epoch15 SHA256 a19083927166fd28669598a8559676d539f2b3dcfacec820448b083a2fe72b11。B40几何20/20，平均324连通体，最大面积16.862%，P95 1.7623mm；C25几何20/20，194.1连通体、32.4448%、P95 1.9044mm；公平同轮B25 376.4/16.4799%/1.6697mm，C更连续但误差更大。C20最大面积35.6741%，C25有所退化。两组连续病例及拓扑通过均0/20，不能称为可用。B41 train loss0.751008，val IoU0.714015、latent MAE0.849227；C28 train loss0.748505，val IoU0.718672、latent MAE0.808472；不同损失定义不直接比较loss。已请求原run失败job重跑，GitHub成功响应，新B job145659580932、新C job145659581113，尚需核实checkpoint加载及B42/C29首步，不重复启动其他run。
+
+
+### D组水密目标试验（2026-12-05）
+
+用户明确授权启动D组。脚本f5f1bce、工作流3d2134d，run47518070952，独立锁RTX4090，保留C组训练；仅在GPU无其他compute进程时启动。使用原Z-only坐标与病例划分。MeshLib仅填充实际边界环，严格核实原始顶点及原始面保持不变、单连通、所有边双面、绕向、退化和自交检查；多环可能同时补齐，报告补洞数量，不擅自重建外冠。ClosedFDG实验子类保留封底，不走原开放冠自动裁剪，固定原256³条件坐标帧、官方encoder/decoder。三个独立验证病例16/26/36牙输出reference_open、reference_closed、native_closed、oracle_closed、oracle_open、comparison.png。重建研究门禁：三例输入严格水密、官方closed oracle最大面积比>=99%、表面P95<=0.15mm（此门禁不等同解码网格严格水密，另记开放边和拓扑）。通过后用一个训练病例四个同roll条件，B原best权重及原latent统计，batch4、BF16+PTv3 FP32、冻结decoder、联合损失structure+latent+0.1geometry、AdamW lr1e-4，300步拟合，0/1/50/100/200/300步输出原始自由解码；拟合研究门禁面积比>=95%、P95<=0.5mm、support IoU>=0.9。仅属单病例拟合，不证明泛化。试验报告及网格输出隔离，原B/C权重不变。D全量训练尚未启动，待真实门禁结果；原有开放冠生产流程不变。B续训50轮完成，C恢复后继续，原run47505930994。 
