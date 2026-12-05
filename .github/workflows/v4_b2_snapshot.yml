@@ -1,0 +1,40 @@
+name: B2 live speed and gradient snapshot
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_b2_snapshot.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 3
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      TF_PROJECT: /home/elos/project/ToothForge3D
+    steps:
+      - name: Read B2 reports and GPU state without touching training
+        shell: bash
+        run: |
+          set -euo pipefail
+          nvidia-smi --query-gpu=name,memory.used,memory.free,utilization.gpu --format=csv
+          nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory,process_name --format=csv
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          root=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"
+          for prefix in ("v4-b2-views-47526659917","v4-b2-throughput-47526500852","v4-b2-throughput-47526683994"):
+              dirs=sorted(root.glob(prefix+"-*"))
+              if not dirs:
+                  print("B2_SNAPSHOT",prefix,"output directory pending",flush=True);continue
+              for d in dirs:
+                  paths=sorted(d.glob("*/report.json"))
+                  if not paths:print("B2_SNAPSHOT",d.name,"report pending",flush=True)
+                  for p in paths:
+                      try:r=json.loads(p.read_text())
+                      except (OSError,ValueError) as e:
+                          print("B2_SNAPSHOT_READ_ERROR",p.parent.name,str(e),flush=True);continue
+                      history=r.get("history",[])
+                      print("B2_SNAPSHOT",json.dumps({"run":d.name,"arm":p.parent.name,"modified_utc":p.stat().st_mtime,**{k:r.get(k) for k in ("phase","complete","errors","latest","view_gradient_norms","renderer_equivalence","samples_per_second","views_per_second","peak_allocated_mib","peak_reserved_mib","mean_step_seconds")},"last_inspection":history[-1] if history else None,"checkpoint_exists":(p.parent/"last.pt").is_file()}),flush=True)
+          PY
