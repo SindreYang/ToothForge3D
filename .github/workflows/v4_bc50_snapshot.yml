@@ -1,0 +1,37 @@
+name: V4 B C live geometry snapshot
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_bc50_snapshot.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 3
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      TF_PROJECT: /home/elos/project/ToothForge3D
+    steps:
+      - name: Read current B C loss and raw mesh validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          nvidia-smi --query-gpu=name,memory.used,memory.free,utilization.gpu --format=csv
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          root=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"
+          for mode in ("geometry","joint"):
+              d=root/f"v4-bc50-{mode}-47505930994"
+              p=d/"report.json"
+              if not p.is_file():
+                  print("BC_SNAPSHOT",mode,"report pending",flush=True);continue
+              r=json.loads(p.read_text())
+              latest=r.get("latest",{})
+              print("BC_SNAPSHOT",mode,json.dumps({**{k:r.get(k) for k in ("phase","complete","errors","start_epoch","source_epoch","source_sha256")},"completed_epochs":len(r.get("history",[])),"latest":{k:v for k,v in latest.items() if k!="geometry"},"last_exists":(d/"last.pt").is_file(),"best_exists":(d/"best.pt").is_file()}),flush=True)
+              for e in r.get("history",[]):
+                  g=e.get("geometry")
+                  print("BC_EPOCH",mode,json.dumps({**{k:e.get(k) for k in ("epoch","train","val","seconds","peak_allocated_mib")},"geometry":{k:v for k,v in g.items() if k!="rows"} if g else None}),flush=True)
+          PY
