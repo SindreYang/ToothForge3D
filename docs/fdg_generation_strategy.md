@@ -249,3 +249,8 @@ MeshFix CPU首次47518405371缺依赖，隔离安装sindre_bind==2.0.0后4751880
 ### D组50轮与颈缘裁剪并行（用户授权）
 
 D50 cache提交059ac31、训练46abbc5、裁剪0f95c09，训练workflow 29c5ace run47523327993，CPU裁剪workflow 16807f2 run47523332475。保留原200训练/20验证独立病例及3640/365条件，880个独立roll目标；使用单独v4_d_watertight_cache_v1，不污染A/B/C；原始外冠保持不变，优先MeshLib封底，失败尝试已验证边界扇形封底，严格水密、退化、绕向及自交门禁，失败目标不静默跳过，全部缓存成功才进入50轮。MeshFix已独立验证但仍非全病例通过，本次不作为默认封底。固定RTX4090锁、batch4、B原best权重及原归一化、结构+latent+0.1geometry、lr1e-4 cosine至1e-5、BF16+PTv3 FP32、冻结官方decoder。每1/5轮20例自由推理，保留raw及裁剪输出，裁剪成功病例数优先选择best。独立CPU审计3例真实封底/3例VAE封底及D单病例2000步输出，沿非平面颈缘line用SindrePy cut_mesh_by_meshlib，按固定+Z咬合方向选冠侧，不使用GT选择；双向边界误差、原外冠点采样覆盖率、偏离原冠点比例、单连通和开放拓扑验收；原始研究门禁margin max<=0.3mm、boundary P95<=0.3mm、0.2mm内覆盖>=95%、偏离<=5%，不等同临床验收。D50提交已触发，尚未核实缓存完成、训练首步、裁剪结果；不宣称50轮已开始梯度更新。
+
+
+### B2：Fibonacci 16视图可微几何监督（用户授权）
+
+D50原缓存694/880通过，111封底失败、75源拓扑不合格，未开始训练；裁剪专项0/7严格通过。用户人工查看D2000仍明显破碎。用户确定回到开放冠B方案，采用PyTorch3D正交256×256、Fibonacci 16相机、Mask/Depth/Normal（法线直接颜色，无光照）监督，不加Latent/Chamfer。脚本8eb9ccd、workflow b0bd2c4 run47526319545。同一训练病例4条件、相同原B best及归一化、lr1e-4、batch4、2000步，B2和纯B基线各自重置模型/优化器。原B Structure+FDG offset/intersection/subdivision保留，B2附加mask L1软轮廓、depth SmoothL1（共同有效像素，归一化相机深度）、normal unsigned cosine（共同物体坐标系，原O-Voxel绕序不可靠，暂不监督符号），权重1/10/1。每步从batch4轮换一个条件渲染全部16视图，每4视图分块；真实渲染一次缓存。视图分支使用预测support和全新SparseTensor自由细分、预测硬交线，O-Voxel train=True可微四分面中心，梯度至offset/split及latent，不宣称离散拓扑选择可微，仍用原B局部监督训练拓扑。每项视图loss首步必须有有限非零latent梯度，失败停止；每检查点输出原始自由推理PLY及16组mask/depth/normal PNG，严格对比实际几何。GPU UUID锁4090，不覆盖B/C/D。优先已有PyTorch3D，缺失则独立临时目录编译官方固定commit590f163，不修改共享ai环境；环境兼容、首步及最终结果尚待核实。单病例拟合不代表泛化，未授权直接全量50轮。
