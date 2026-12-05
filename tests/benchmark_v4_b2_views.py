@@ -45,7 +45,7 @@ def render(v,f,cam,soft):
     outputs=[]
     for j in range(0,VIEWS,CHUNK):
         n=min(CHUNK,VIEWS-j)
-        raster=MeshRasterizer(cameras=cam[j:j+n],raster_settings=RasterizationSettings(
+        raster=MeshRasterizer(cameras=cam[list(range(j,j+n))],raster_settings=RasterizationSettings(
             image_size=SIZE,blur_radius=math.log(1/SIGMA-1)*SIGMA if soft else 0.,
             faces_per_pixel=8 if soft else 1,bin_size=None,
             max_faces_per_bin=200000 if ORIGINAL else None,
