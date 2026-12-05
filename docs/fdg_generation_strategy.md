@@ -212,3 +212,9 @@ A run 47484779297 job 145563865316 实际已通过GPU调度并训练，完成28�
 ### 2026-12-05 A组50轮正式完成
 
 A run 47484779297 job 145592548001 success；UTC 08:40:46 日志 V4_FULL50_COMPLETE latent 50，第50轮910步，按每轮910步累计45500步（含断点恢复的逻辑步数）。最终平均训练Loss=0.232941，验证Structure IoU=0.108314、Recall=0.127510、Precision=0.124429、标准化Latent MAE=0.852944、raw MAE=4.450208；第50轮峰值allocated=6150.66MiB、训练184.32秒。B最终IoU=0.721187、MAE=0.846180，结构泛化明显更稳定；A epoch25 best 独立几何指标优于B best，但两者推理随机种子不同，均严格拓扑0/20。不同Loss定义与GPU不可直接比较。A epoch47 last诊断仅1/20自由解码成功，不代表epoch50最终权重；最终同种子几何对照及实时监控报告尚未核实。保留两组权重，不修改训练方案。
+
+
+### B组扩大真实数据训练及效率优先（2026-12-05）
+
+用户要求基于B组几何监督扩大训练并最大化效率。只读数据与硬件盘点 run 47503683438 已通过：当前 /home/elos/project/ToothForge3D/datasets 仅存在 molar6_220.db 原库和同一220例修复库，不是440个独立病例；未在项目datasets及/home/elos/project/datasets发现额外可用大规模LMDB。A/B原实验均完成50轮，原best存在。L40S空闲45020MiB，4090空闲22843MiB，磁盘剩余7.0T。扩大真实病例训练尚未启动，禁止把旋转/增强重复计为新病例或把验证病例重新混入训练。保留B原最优权重和官方Decoder，原32维latent及256³分辨率、512宽8层、BF16+PTv3 FP32、纯Geometry+Structure监督不变。
+提交 ea922b1、f0b861e 新增 tests/benchmark_v4_b_throughput.py 与 v4_b_throughput.yml，run 47503758028，两个Runner分别锁L40S/4090，已核验低显存远程桌面进程允许共存，不抢其他训练。用原B best及1024条确定性真实训练条件子集做端到端完整forward、几何反传、梯度裁剪及fused AdamW更新。测试batch4/8/16/24/32（L40S追加48/64）及Decoder activation checkpoint开关，4步预热20步计时，记录真实samples/s、P50/P95步耗时、峰值allocated/reserved、有限loss及非零几何梯度，显存保留15%余量后按实测吞吐选择配置。每配置独立恢复原B best，不保存试验模型，不污染原训练。双卡先各自单卡benchmark，不未经实测承诺DDP收益。新大库需实际挂载/传输并校验真实FDI、病例级去重和划分、开放冠及真实颈缘，再进入可恢复的批量FDG缓存与训练；沿用B权重时保留原latent归一化统计或作显式等价迁移。未确认新增病例数据来源及训练性能结果，不宣称已经完成扩大训练。
