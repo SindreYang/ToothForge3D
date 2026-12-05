@@ -254,3 +254,8 @@ D50 cache提交059ac31、训练46abbc5、裁剪0f95c09，训练workflow 29c5ace 
 ### B2：Fibonacci 16视图可微几何监督（用户授权）
 
 D50原缓存694/880通过，111封底失败、75源拓扑不合格，未开始训练；裁剪专项0/7严格通过。用户人工查看D2000仍明显破碎。用户确定回到开放冠B方案，采用PyTorch3D正交256×256、Fibonacci 16相机、Mask/Depth/Normal（法线直接颜色，无光照）监督，不加Latent/Chamfer。脚本8eb9ccd、workflow b0bd2c4 run47526319545。同一训练病例4条件、相同原B best及归一化、lr1e-4、batch4、2000步，B2和纯B基线各自重置模型/优化器。原B Structure+FDG offset/intersection/subdivision保留，B2附加mask L1软轮廓、depth SmoothL1（共同有效像素，归一化相机深度）、normal unsigned cosine（共同物体坐标系，原O-Voxel绕序不可靠，暂不监督符号），权重1/10/1。每步从batch4轮换一个条件渲染全部16视图，每4视图分块；真实渲染一次缓存。视图分支使用预测support和全新SparseTensor自由细分、预测硬交线，O-Voxel train=True可微四分面中心，梯度至offset/split及latent，不宣称离散拓扑选择可微，仍用原B局部监督训练拓扑。每项视图loss首步必须有有限非零latent梯度，失败停止；每检查点输出原始自由推理PLY及16组mask/depth/normal PNG，严格对比实际几何。GPU UUID锁4090，不覆盖B/C/D。优先已有PyTorch3D，缺失则独立临时目录编译官方固定commit590f163，不修改共享ai环境；环境兼容、首步及最终结果尚待核实。单病例拟合不代表泛化，未授权直接全量50轮。
+
+
+### B2训练效率专项（用户要求）
+
+原B2 run47526319545仍执行，不取消或重复启动。提交aad8edf、c9a9008新增独立L40S端到端吞吐对照 run47526500852，保持16视图、256分辨率、batch4、每步1条件16视图和原loss，比较原4视图分块、优化16/8/4视图分块。优化项：法线仅计算一次、只插值最近可见面的法线（软轮廓仍使用8层）、去掉不合理的固定200000 faces-per-bin预分配，使用默认容量。每候选独立进程、相同B best起点，先对同一预测网格验证原/优化loss及顶点梯度数值等价，检查各视图loss对latent梯度，4步预热+12步实测完整前向反向AdamW步，按实测吞吐且峰值reserved<=90%显存选择。L40S结果不得直接当作4090最优配置，后续需实际4090复测。暂未得到真实性能或显存数字，不为占满显存牺牲吞吐，不减视图、分辨率或监督项。
