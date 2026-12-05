@@ -1,0 +1,78 @@
+name: V4 B exported mesh connectivity audit
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_b_mesh_audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - name: Read exact exported PLY files and compute face-connected components
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          "$py" - <<'PY'
+          import json,os,hashlib
+          from pathlib import Path
+          import numpy as np
+          from scipy.sparse import coo_matrix
+          from scipy.sparse.csgraph import connected_components
+          root=Path(os.environ["TF_PROJECT"])
+          path=root/"outputs/regression/runs/v4-b-inference-47484740474-1"
+          digest=hashlib.sha256((root/"datasets/augmented_manifest.json").read_bytes()).hexdigest()
+          inv=json.loads((root/"outputs/training/v4_z_only_roll4_open_crown_v1"/digest[:16]/"inventory.json").read_text())
+          held=sorted([r for r in inv["entries"] if r["split"]=="val" and r["slot"]==0],key=lambda r:(r["fdi"],r["source_index"]))
+          assert len(held)==20
+          def get_mesh(p):
+              with p.open("rb") as stream:
+                  header=[]
+                  while True:
+                      line=stream.readline()
+                      assert line, "incomplete PLY header"
+                      s=line.decode("ascii").strip();header.append(s)
+                      if s=="end_header":break
+                  assert "format binary_little_endian 1.0" in header
+                  nv=int(next(s.split()[-1] for s in header if s.startswith("element vertex ")))
+                  nf=int(next(s.split()[-1] for s in header if s.startswith("element face ")))
+                  v=np.fromfile(stream,dtype="<f4",count=nv*3).reshape(nv,3)
+                  a=np.fromfile(stream,dtype=[("n","u1"),("v","<i4",(3,))],count=nf)
+                  assert len(a)==nf and (a["n"]==3).all() and not stream.read(1)
+                  return v,a["v"]
+          def measure(v,f):
+              assert len(f)>0 and f.min()>=0 and f.max()<len(v)
+              # Face components connect along complete edges, not just shared vertices.
+              edge=np.sort(np.concatenate([f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]]),axis=1)
+              _,inv,cnt=np.unique(edge,axis=0,return_inverse=True,return_counts=True)
+              ids=np.tile(np.arange(len(f)),3);order=np.argsort(inv,kind="stable")
+              a,b=order[:-1],order[1:]
+              same=inv[a]==inv[b];a=ids[a[same]];b=ids[b[same]]
+              graph=coo_matrix((np.ones(len(a),np.uint8),(a,b)),shape=(len(f),len(f))).tocsr()
+              n,labels=connected_components(graph,directed=False)
+              sizes=np.bincount(labels,minlength=n)
+              tri=v[f].astype(np.float64);area=np.linalg.norm(np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]),axis=1)*.5
+              areas=np.bincount(labels,weights=area,minlength=n)
+              return dict(vertices=len(v),faces=len(f),components=int(n),tiny_components=int((sizes<=10).sum()),largest_face_fraction=float(sizes.max()/len(f)),largest_area_fraction=float(areas.max()/max(areas.sum(),1e-12)),boundary_edges=int((cnt==1).sum()),nonmanifold_edges=int((cnt>2).sum()))
+          report={}
+          for mode in ("reference","best","last"):
+              rows=[]
+              for i,row in enumerate(held):
+                  if mode=="reference":
+                      with np.load(row["target"],allow_pickle=False) as z:v,f=z["vertices"],z["faces"]
+                  else:v,f=get_mesh(path/mode/f"case_{i+1:02d}_{row['fdi']}.ply")
+                  m=measure(v,f)
+                  rows.append(m)
+                  print("B_MESH_CASE",mode,i+1,json.dumps(m),flush=True)
+              report[mode]={"cases":len(rows),"mean":{k:float(np.mean([x[k] for x in rows])) for k in rows[0]},"median_components":float(np.median([x["components"] for x in rows])),"single_component":sum(x["components"]==1 for x in rows)}
+          print("B_MESH_SUMMARY",json.dumps(report),flush=True)
+          PY
