@@ -1,0 +1,62 @@
+name: V4 B scale-up data and hardware inventory
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_b_scale_inventory.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      TF_PROJECT: /home/elos/project/ToothForge3D
+    steps:
+      - name: Inspect dataset counts, memory and GPU headroom
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
+          nvidia-smi --query-gpu=name,uuid,memory.total,memory.free,utilization.gpu --format=csv
+          nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory,process_name --format=csv
+          free -h
+          df -h "$TF_PROJECT"
+          nproc
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          "$py" - <<'PY'
+          import json,os
+          from pathlib import Path
+          import numpy as np
+          from sindre.lmdb import Reader
+          root=Path(os.environ["TF_PROJECT"])
+          paths=set()
+          # Only known project dataset locations, no broad private filesystem scan.
+          for base in (root/"datasets",Path("/home/elos/project/datasets")):
+              if not base.exists():continue
+              for p in base.rglob("*"):
+                  if p.suffix.lower() in (".db",".lmdb") and len(p.relative_to(base).parts)<=4:paths.add(p)
+          for p in sorted(paths):
+              info={"path":str(p),"size_bytes":p.stat().st_size}
+              try:
+                  with Reader(str(p)) as r:
+                      info["records"]=len(r)
+                      if len(r):
+                          record=r[0];info["keys"]=sorted(record.keys())
+                          for k in ("current_mesh","design_mesh"):
+                              a=record.get(k)
+                              if isinstance(a,dict):info[k+"_keys"]=sorted(a.keys())
+                          a=record.get("design_mesh")
+                          if isinstance(a,dict) and a.get("fdi") is not None:info["first_fdi"]=np.asarray(a["fdi"]).item()
+              except Exception as e:info["error"]=str(e)
+              print("B_DATA_INVENTORY",json.dumps(info,default=str),flush=True)
+          for p in sorted((root/"datasets").glob("*")):
+              if p.suffix.lower() not in (".db",".lmdb",".json"):print("B_DATA_ENTRY",p.name,flush=True)
+          for mode,run in (("latent",47484779297),("geometry",47378099734)):
+              out=root/"outputs/regression/runs"/f"v4-full50-{mode}-{run}"
+              p=out/"report.json"
+              if p.is_file():
+                  r=json.loads(p.read_text());print("B_BASELINE",mode,json.dumps({"complete":r.get("complete"),"epoch":r.get("latest",{}).get("epoch"),"best_exists":(out/"best.pt").is_file()}),flush=True)
+          PY
