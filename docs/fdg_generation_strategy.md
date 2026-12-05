@@ -189,3 +189,9 @@ RTX4090 run 47372451395 第二次初始化失败，错误为 FlexiDualGridVaeEnc
 ### 2026-12-05 B组50轮正式完成
 
 原 run 47378099734 的重试 job 145539055817 已 success，真实日志第39轮第1步恢复、最终 V4_FULL50_COMPLETE geometry 50。第50轮训练 Loss=0.740253，support BCE=0.000008425、Dice loss=0.000021936、offset=0.101435、intersection=0.055940、subdivision=0.582858；365条验证条件平均 Structure IoU=0.721187、Recall=0.852054、Precision=0.823741、标准化 Latent MAE=0.846180、raw MAE=4.415391；峰值 allocated=7265.01MiB、每轮133.50s。第20轮至50轮验证IoU基本平台，训练结构损失近零，存在过拟合迹象。CI success 仅确认训练流程完成，不等于几何/拓扑通过，最终20病例几何报告仍待监控采集。A job 145539055538 仍运行中，实时日志404，未确认优化步数。保留现有实验，不新增训练或改变监督。
+
+
+### 2026-12-05 A组GPU调度根因与B组独立推理
+
+用户要求解决A组并实际推理B组。只读诊断 run 47484694695 成功：L40S free 45020MiB、util 0%，唯一计算进程为 /usr/lib/sindredesklite/sindredesklite（PID 912319，464MiB），原A组以任意计算进程存在即等待而阻塞，未发现 A report/last.pt/best.pt；B组50轮 report/last.pt/best.pt 存在。提交 ac0be1f 新增 A 专用 workflow v4_a_resume.yml（run 47484779297）：严格 checkout 原对照源码 95c740aa、复用共享缓存及 UUID flock，仅允许已核实远程桌面可执行文件及总上下文<=1024MiB、空闲显存>=32768MiB、util<=10%，连续三次满足才开始；未知进程仍等待，绝不终止远程桌面或其他任务。使用原 v4-full50 concurrency group 替代无训练进展的旧 A（B 已完成），不改变原始模型、损失、数据、种子及50轮训练参数。新A实际训练启动仍待确认。
+B原训练最终监控：20/20自由解码，平均 Surface P95=1.715048mm、颈缘最大误差均值1.542373mm、严格拓扑0/20。新增 tests/infer_v4_b_full50.py 及 workflow v4_b_inference.yml（run 47484740474），独立从 best.pt 与 last.pt 加载权重，各20原始holdout病例，条件仅颈缘与扫描点云及FDI，使用条件帧、预测稀疏坐标及官方冻结decoder，GT仅在预测后用于测量与相同视角对比。输出40份原始预测PLY、两角度共8张三列对比PNG及每例指标，原始病例及渲染仅保留服务器，CI仅上传去标识化数字报告；不修复或替换预测以掩盖问题。B实际推理任务已启动，独立验收待完成。保持其他任务不受影响。
