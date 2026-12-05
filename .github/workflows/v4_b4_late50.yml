@@ -1,4 +1,4 @@
-name: V4 B4-B 200-case batch8 late decoder training
+name: V4 B4-B and B4-C 200-case batch8 joint training
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
@@ -10,11 +10,21 @@ concurrency:
   group: v4-b4-late50
   cancel-in-progress: false
 jobs:
-  diagnose:
+  train:
+    name: ${{ matrix.arm }} decoder / ${{ matrix.gpu }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: late
+            gpu: NVIDIA GeForce RTX 4090
+          - arm: full
+            gpu: NVIDIA L40S
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
     env:
-      TF_GPU_NAME: NVIDIA GeForce RTX 4090
+      TF_GPU_NAME: ${{ matrix.gpu }}
+      TF_B4_ARM: ${{ matrix.arm }}
       TF_VIEW_CHUNK: "16"
       TF_RENDER_ORIGINAL: "0"
       TF_PROJECT: /home/elos/project/ToothForge3D
@@ -26,7 +36,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: B4-B 50 epoch training with exact checkpoint resume
+      - name: B4 50 epoch training with exact checkpoint resume
         shell: bash
         run: |
           set -euo pipefail
@@ -36,7 +46,7 @@ jobs:
           test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
           export TF_OFFICIAL_ROOT="$src"
           export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
-          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-b4-late50-$GITHUB_RUN_ID"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-b4-multi-$TF_B4_ARM-$GITHUB_RUN_ID"
           export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
           mkdir -p "$TF_RESULTS"
           echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
@@ -90,7 +100,7 @@ jobs:
         if: always() && env.TF_RESULTS != ''
         uses: actions/upload-artifact@v4
         with:
-          name: v4-b4-late50-metrics-${{ github.run_attempt }}
+          name: v4-b4-multi-${{ matrix.arm }}-metrics-${{ github.run_attempt }}
           path: ${{ env.TF_RESULTS }}/report.json
           if-no-files-found: warn
           retention-days: 7
