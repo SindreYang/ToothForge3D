@@ -1,0 +1,78 @@
+name: V4 B2 16-view PyTorch3D matched fit
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_b2_views.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v4-b2-views
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 360
+    env:
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      SPARSE_CONV_BACKEND: flex_gemm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify renderer and compare B versus B2 on same open crown
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2"
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-b2-views-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          mkdir -p "$TF_RESULTS"
+          echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA GeForce RTX 4090" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
+          flock -w 300 9
+          for i in $(seq 1 20); do
+            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+            [[ -z "$active" ]] && break
+            echo "GPU_BUSY: preserve existing workload"
+            sleep 15
+          done
+          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+          # Prefer the existing installation; if missing, compile a pinned
+          # renderer in a private directory, not in the shared ai environment.
+          if ! "$py" -c 'from pytorch3d import _C; from pytorch3d.renderer import MeshRasterizer'; then
+            deps="$(mktemp -d "$RUNNER_TEMP/b2-render.XXXXXX")"
+            trap 'rm -rf "$deps"' EXIT
+            export PYTHONPATH="$deps:$PYTHONPATH"
+            export FORCE_CUDA=1 TORCH_CUDA_ARCH_LIST=8.9 MAX_JOBS=4
+            "$py" -m pip install --disable-pip-version-check --no-deps --target "$deps" iopath==0.1.10 portalocker==2.10.1
+            "$py" -m pip install --disable-pip-version-check --no-build-isolation --no-deps --target "$deps" 'git+https://github.com/facebookresearch/pytorch3d.git@590f1630a5c83e053d7f34af2b2c0b4cb3794282'
+          fi
+          "$py" -c 'import torch,pytorch3d; from pytorch3d import _C; print("B2_RENDERER",torch.__version__,pytorch3d.__version__,torch.cuda.get_device_name(0))'
+          "$py" -m py_compile tests/fit_v4_b2_views.py
+          base="$TF_RESULTS"
+          export TF_B2_STEPS=2000
+          for mode in views baseline; do
+            export TF_B2_MODE="$mode"
+            export TF_RESULTS="$base/$mode"
+            mkdir -p "$TF_RESULTS"
+            "$py" -u -m tests.fit_v4_b2_views
+          done
+      - name: Publish de-identified numeric report
+        if: always() && env.TF_RESULTS != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: v4-b2-views-metrics
+          path: ${{ env.TF_RESULTS }}/*/report.json
+          if-no-files-found: warn
+          retention-days: 7
