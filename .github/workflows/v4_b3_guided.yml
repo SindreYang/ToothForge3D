@@ -1,4 +1,4 @@
-name: V4 B3 GT guided topology official shared weights
+name: V4 B3 guided topology hard-visible render retry
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
