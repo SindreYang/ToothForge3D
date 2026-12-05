@@ -173,10 +173,14 @@ class FDGDataset(Dataset):
             np.random.set_state(state)
         return np.concatenate((result["xyz"], normals), axis=1).astype(np.float32), result["labels"]
 
-    def __getitem__(self, index: int | tuple[int, bool]) -> dict[str, Tensor]:
+    def __getitem__(self, index: int | tuple[int, bool] | tuple[int, bool, str]) -> dict[str, Tensor]:
         augment = self.augment
+        forced_scan = None
         if isinstance(index, tuple):
-            index, augment = index
+            if len(index) == 3:
+                index, augment, forced_scan = index
+            else:
+                index, augment = index
             if not isinstance(augment, (bool, np.bool_)):
                 raise TypeError("样本索引中的 augment 必须是布尔值")
         index = int(index)
@@ -267,6 +271,10 @@ class FDGDataset(Dataset):
             weights = {"full": .20, "large": .20, "medium": .20, "local": .25, "preparation": .15}
             p = np.array([weights[item[2]] for item in pool], dtype=float)
             key = pool[int(rng.choice(len(pool), p=p/p.sum()))][0]
+            if forced_scan is not None:
+                if forced_scan not in {"original", *keys}:
+                    raise ValueError("指定扫描增强不存在")
+                key = forced_scan
             if key != "original":
                 payload = self.reader.get_meta(key)
                 if not isinstance(payload, bytes):

@@ -1,0 +1,58 @@
+name: V4 live read-only monitor
+on:
+  push:
+    branches: [feat/wide-fdg-500-epochs]
+    paths: [.github/workflows/v4_live_monitor.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v4-live-monitor
+  cancel-in-progress: true
+jobs:
+  monitor:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 65
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      OMP_NUM_THREADS: "1"
+    steps:
+      - name: Read training progress and GPU utilization every minute
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$TF_PROJECT/outputs/regression/runs"
+          echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
+          for i in $(seq 1 60); do
+            date -Is
+            nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv
+            nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv
+            python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"
+          for prefix in ("v4-full50-latent-","v4-full50-geometry-","v4-latent-fit-","v4-geometry-fit-"):
+              dirs=sorted((p for p in root.glob(prefix+"*") if p.is_dir() and "width256" not in p.name),key=lambda p:p.stat().st_mtime,reverse=True)
+              for p in dirs[:2]:
+                  report=p/"report.json"
+                  if not report.exists():
+                      print("V4_MONITOR",p.name,"report pending",flush=True);continue
+                  try:
+                      r=json.loads(report.read_text())
+                      history=r.get("history",[])
+                      summary={k:r[k] for k in ("experiment","phase","epochs","complete","errors","latent_tokens","vae_oracle","fit_metrics","fitted_geometry","geometry_gradient_norm","latent_fit_gate") if k in r}
+                      if r.get("latest"):summary["latest"]=r["latest"]
+                      elif history:summary["latest"]=history[-1]
+                      if history and r.get("epochs"):summary["completed_epochs"]=len(history)
+                      print("V4_MONITOR",p.name,json.dumps(summary,ensure_ascii=False),flush=True)
+                  except (OSError,ValueError) as e:
+                      print("V4_MONITOR_READ_ERROR",p.name,str(e),flush=True)
+          for p in (Path(os.environ["TF_PROJECT"])/"outputs/training/v4_full50_cache_v1").glob("*/inventory.json"):
+              try:
+                  r=json.loads(p.read_text())
+                  print("V4_CACHE_MONITOR",p.parent.name,"targets",len(r.get("targets",[])),"complete",r.get("complete"),"errors",len(r.get("errors",[])),flush=True)
+              except (OSError,ValueError) as e:print("V4_CACHE_MONITOR_READ_ERROR",str(e),flush=True)
+          PY
+            sleep 60
+          done

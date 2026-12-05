@@ -47,6 +47,7 @@ class MCDGConditionEncoder(nn.Module):
         view_tokens: int = 16,
         jaw_tokens: int = 32,
         point_encoder: nn.Module | None = None,
+        target_condition: nn.Module | None = None,
     ):
         super().__init__()
         if min(image_dim, hidden_dim, point_dim, num_heads, frequencies,
@@ -59,6 +60,7 @@ class MCDGConditionEncoder(nn.Module):
         self.hidden_dim = hidden_dim
         self.margin_points = margin_points
         self.point_encoder = point_encoder
+        self.target_condition = target_condition
 
         # 三视图共享图像投影和重采样权重，但每个视角保留独立的局部 tokens。
         self.view_projection = MLP(width=image_dim, output_width=hidden_dim)
@@ -184,8 +186,9 @@ class MCDGConditionEncoder(nn.Module):
         view_ids = torch.arange(view_count, device=view_features.device)
         if view_mask is None:
             view_mask = torch.ones((batch_size, 3), device=view_features.device, dtype=torch.bool)
-        if view_mask.shape != (batch_size, 3) or not view_mask.bool().any(dim=1).all():
-            raise ValueError("view_mask 必须为 [B,3] 且每例至少一张有效视图")
+        if view_mask.shape != (batch_size, 3):
+            raise ValueError("view_mask 必须为 [B,3]")
+        # 仅颈缘线输入允许全部视图缺失；固定牙位、尺寸及颈缘 token 仍有效。
         view_mask = view_mask.bool()
         if view_scale_mm is None:
             view_scale_mm = view_features.new_zeros(batch_size, 3)
@@ -219,6 +222,11 @@ class MCDGConditionEncoder(nn.Module):
             + self.tooth_type_embedding(tooth_type)
             + self.side_embedding(is_left.long())
         )
+        target_mask = torch.ones_like(jaw, dtype=torch.bool)
+        if self.target_condition is not None:
+            target_token, target_mask = self.target_condition(jaw, target_position)
+            if target_token.shape != (batch_size, self.hidden_dim) or target_mask.shape != (batch_size,):
+                raise ValueError("invalid target condition contract")
         previous = torch.roll(margin_line, 1, dims=1)
         following = torch.roll(margin_line, -1, dims=1)
         tangent = F.normalize(following - previous, dim=-1, eps=1e-8)
@@ -244,6 +252,18 @@ class MCDGConditionEncoder(nn.Module):
             if jaw_present.shape != (batch_size,):
                 raise ValueError("jaw_present 必须是 [B]")
             present = jaw_present.bool()
+            if present.any():
+                if jaw_points.shape[1] < 1 or not torch.isfinite(jaw_points[present]).all():
+                    raise ValueError("有效牙弓点云必须非空且数值有限")
+                # PTv3 的网格为归一化坐标 0.01（0.1mm）。
+                # 极端残缺输入重复采样后可能只剩一个体素，Hilbert depth=0 会报错。
+                # 此时邻牙信息不足，沿用原有缺失邻牙掩码；不改动真实坐标或监督。
+                xyz = jaw_points[present, :, :3] / 10.0
+                grid = torch.div(xyz - xyz.amin(dim=1, keepdim=True), 0.01, rounding_mode="trunc")
+                valid_context = grid.amax(dim=(1,2)) >= 1
+                effective_present = present.clone()
+                effective_present[present] = valid_context
+                present = effective_present
             if present.any():
                 if self.point_encoder is None:
                     raise ValueError("有实际牙弓时必须传入 SindrePy PTv3 point_encoder")
@@ -281,7 +301,7 @@ class MCDGConditionEncoder(nn.Module):
                 ).clamp(0, 31)
                 projected_points = projected_points + self.relative_position_embedding(relative)
                 queries = self.jaw_queries.expand(points.shape[0], -1, -1)
-                jaw_context[present] = self.jaw_resampler(queries, projected_points)
+                jaw_context[present] = self.jaw_resampler(queries, projected_points).to(jaw_context.dtype)
                 jaw_token_mask[present] = True
         elif jaw_labels is not None or jaw_present is not None:
             raise ValueError("jaw_labels / jaw_present 不允许脱离 jaw_points 单独传入")
@@ -321,7 +341,8 @@ class MCDGConditionEncoder(nn.Module):
             batch_size, 2 + margin_tokens.shape[1],
             dtype=torch.bool, device=view_features.device,
         )
-        return {
+        fixed_mask[:, 0] = target_mask
+        result = {
             "tokens": tokens,
             "mask": torch.cat((view_token_mask, fixed_mask, jaw_token_mask), dim=1),
             "global_condition": global_condition,
@@ -329,6 +350,9 @@ class MCDGConditionEncoder(nn.Module):
             "effective_size": effective_size,
             "size_known": size_known,
         }
+        if self.target_condition is not None:
+            result.update(fdi_condition=target_token, fdi_enabled=target_mask)
+        return result
 
 
 @dataclass(frozen=True)
@@ -462,7 +486,10 @@ class LightFDGModel(nn.Module):
         gamma, beta = self.film(global_feature).chunk(2, dim=-1)
         volume = volume * (1 + 0.1 * torch.tanh(gamma)[..., None, None, None])
         volume = volume + beta[..., None, None, None]
-        volume = volume + self.backbone(volume)
+        if getattr(self.backbone, "conditioned", False):
+            volume = self.backbone(volume, conditions)
+        else:
+            volume = volume + self.backbone(volume)
         coarse_logits = self.coarse_head(volume)[:, 0]
         return {
             "volume": volume, "global": global_feature,

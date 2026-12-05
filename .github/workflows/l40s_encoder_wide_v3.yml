@@ -1,0 +1,73 @@
+name: L40S encoder-only V3 capacity acceptance
+on:
+  push:
+    branches: [feat/wide-fdg-500-epochs]
+    paths:
+      - .github/workflows/l40s_encoder_wide_v3.yml
+      - src/encoder_wide_fdg_v3.py
+      - src/model.py
+      - tests/smoke_encoder_wide_v3.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: l40s-encoder-wide-v3-smoke
+  cancel-in-progress: false
+jobs:
+  syntax:
+    if: github.repository == 'SindreYang/ToothForge3D' && github.ref == 'refs/heads/feat/wide-fdg-500-epochs'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m py_compile src/model.py src/encoder_wide_fdg_v3.py tests/train_encoder_wide.py tests/smoke_encoder_wide_v3.py
+  smoke:
+    if: github.repository == 'SindreYang/ToothForge3D' && github.ref == 'refs/heads/feat/wide-fdg-500-epochs'
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 90
+    env:
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      TF_PROJECT: /home/elos/project/ToothForge3D/outputs/migration/molar6_db_47305182737_1
+      TF_DB: /home/elos/project/ToothForge3D/datasets/molar6_220_repaired_47305182737_1/molar6_220.db
+      TF_ENCODER_VARIANT: v3
+      TF_ENCODER_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Isolated L40S synthetic and real training step
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA L40S" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          lock="/home/elos/project/ToothForge3D/datasets/.gpu-${gpu}.lock"
+          exec 9>"$lock"
+          flock -w 1800 9
+          for i in $(seq 1 60); do
+            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+            [[ -z "$active" ]] && break
+            echo "L40S_BUSY: preserving existing GPU workloads"
+            sleep 30
+          done
+          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.smoke_encoder_wide_v3
+          export TF_ENCODER_MANIFEST="$TF_PROJECT/datasets/augmented_manifest.json"
+          export TF_ENCODER_SOURCE="$TF_PROJECT/datasets/best.pt"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/encoder-v3-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ ! -s "$TF_ENCODER_MANIFEST" || ! -s "$TF_ENCODER_SOURCE" ]]; then
+            echo "::warning::Real-data smoke not ready; synthetic CUDA smoke only"
+            exit 0
+          fi
+          digest="$(sha256sum "$TF_ENCODER_MANIFEST" | cut -c1-16)"
+          if [[ ! -s "$TF_PROJECT/outputs/training/molar6_canonical_original_cache_v1/$digest/inventory.json" || ! -s "$TF_PROJECT/outputs/training/molar6_canonical_aug_cache_v1/$digest/inventory.json" ]]; then
+            echo "::warning::Real-data cache not ready; synthetic CUDA smoke only"
+            exit 0
+          fi
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.train_encoder_wide
