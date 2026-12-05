@@ -1,0 +1,77 @@
+name: Audit selected DB mapping and canonical training assets
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_training_asset_audit.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-training-asset-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 20
+    steps:
+      - name: Audit DB index mapping, checkpoints, and prior caches
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /home/elos/project/ToothForge3D
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import os,json,hashlib,torch,collections
+          from pathlib import Path
+          from sindre.lmdb import Reader
+          root=Path.cwd(); ds=root/"datasets"
+          meta=json.loads((ds/"molar6_220.json").read_text())
+          rows=meta["records"]
+          print("MAP_ROWS",len(rows),"source_unique",len({r["source_index"] for r in rows}),"selected_indices",len({r["index"] for r in rows}))
+          with Reader(str(ds/"molar6_220.db")) as db:
+              print("DB_LEN",len(db))
+              mismatches=[]
+              for m in rows:
+                  i=int(m["index"]); rec=db[i]
+                  fdi=rec.get("target_fdi")
+                  if fdi is None:fdi=rec.get("design_mesh",{}).get("fdi")
+                  order=hashlib.sha256(str(rec.get("order_name","")).strip().encode()).hexdigest()
+                  digest=hashlib.sha256()
+                  for k,dtype in (("vertices","<f4"),("faces","<i8")):
+                      x=__import__("numpy").ascontiguousarray(rec["design_mesh"][k],dtype=dtype)
+                      digest.update(__import__("numpy").asarray(x.shape,dtype="<i8").tobytes());digest.update(x.tobytes())
+                  got=(int(fdi),order,digest.hexdigest())
+                  want=(int(m["fdi"]),m["group"],m["mesh_digest"])
+                  if got!=want:mismatches.append((i,got,want))
+              print("DB_MAP_MATCH",len(mismatches)==0,"MISMATCH_COUNT",len(mismatches),"SAMPLE",mismatches[:2])
+          runs=root/"outputs/regression/runs"
+          for run in ("46387404988-1","46397310169-2","47095072957-1"):
+              p=runs/run
+              print("RUN",run,"exists",p.is_dir())
+              if p.is_dir():
+                  for q in sorted(p.rglob("*")):
+                      if q.is_file() and (q.suffix in (".pt",".npz",".json")):
+                          print("RUN_FILE",str(q.relative_to(root)),q.stat().st_size)
+          for p in (root/"outputs/training").glob("*"):
+              if p.is_dir():
+                  files=sum(1 for x in p.rglob("*") if x.is_file())
+                  print("TRAIN_CACHE",p.name,"files",files)
+          for ck in ("best.pt","last.pt"):
+              obj=torch.load(ds/ck,map_location="cpu",weights_only=False)
+              print("CKPT",ck,"epoch",obj.get("epoch"),"best_epoch",obj.get("best_epoch"),"step",obj.get("step"),"stage",obj.get("stage"),"best_score",obj.get("best_score"))
+              print("CKPT_CONTRACT",ck,str(obj.get("contract"))[:4000])
+              print("CKPT_BASELINE",ck,str(obj.get("baseline"))[:4000])
+              hist=obj.get("history")
+              print("CKPT_HISTORY",ck,"type",type(hist).__name__,"len",len(hist) if hasattr(hist,"__len__") else None,"tail",str(hist[-3:] if isinstance(hist,list) else hist)[:4000])
+          a=torch.load(ds/"best.pt",map_location="cpu",weights_only=False)["model"]
+          b=torch.load(ds/"last.pt",map_location="cpu",weights_only=False)["model"]
+          total=0.;mx=0.;changed=0
+          for k in a:
+              if k in b and torch.is_tensor(a[k]) and torch.is_tensor(b[k]):
+                  d=(a[k].float()-b[k].float()).abs()
+                  total+=float(d.square().sum());mx=max(mx,float(d.max()))
+                  changed+=int(bool((d!=0).any()))
+          print("BEST_LAST_DIFF","changed_tensors",changed,"l2",total**.5,"max_abs",mx)
+          PY
+          echo "CACHE PATH SUMMARY"
+          find outputs/training -maxdepth 3 -type d | sort | head -200

@@ -14,10 +14,11 @@ import torch
 from tests.train_canonical_full_originals import FullOriginals,DiskCases
 from tests.prepare_canonical_full import POLICY,FDIS
 from tests.prepare_canonical_augmentations import AUG_POLICY
-from tests.molar6_fdg_data import AUG_RUN,save_atomic
+from tests.molar6_fdg_data import save_atomic
+from tests.canonical_data_paths import get_manifest_path
 from tests.run_wide_fdg_500 import WideFDGModel,create_light_fdg_model
 
-EPOCHS=20
+EPOCHS=int(os.environ.get("TF_TRAIN_EPOCHS","20"))
 N=3640
 HEAD_LR=5e-5
 BACKBONE_LR=1e-5
@@ -80,7 +81,7 @@ class AugmentedTraining(FullOriginals):
 
     def run(self):
         torch.backends.cudnn.benchmark=False
-        manifest=self.project/"outputs/regression/runs"/AUG_RUN/"molar6/augmented_manifest.json"
+        manifest=get_manifest_path(self.project)
         digest=hashlib.sha256(manifest.read_bytes()).hexdigest()
         base_root=self.project/"outputs/training/molar6_canonical_original_cache_v1"/digest[:16]
         root=self.project/"outputs/training/molar6_canonical_aug_cache_v1"/digest[:16]
@@ -107,16 +108,22 @@ class AugmentedTraining(FullOriginals):
         self.cases={"augmented":AugmentedCases(entries,base_entries,digest),
                     "original_holdout":DiskCases(base_entries,POLICY,digest)}
         sample=self.cases[self.mode][bank[0]["group_index"]]["sample"]
-        source=self.project/"outputs/training/molar6_canonical_full_originals_v1/best.pt"
+        continuation=os.environ.get("TF_CONTINUE_BEST")
+        source=Path(continuation) if continuation else self.project/"outputs/training/molar6_canonical_full_originals_v1/best.pt"
         initial=torch.load(source,map_location="cpu",weights_only=True)
-        assert initial["stage"]==2 and initial["epoch"]==initial["best_epoch"]==10
-        assert initial["contract"]["manifest_sha256"]==digest and initial["contract"]["policy"]==POLICY
+        assert initial["contract"]["manifest_sha256"]==digest
+        if continuation:
+            assert initial["stage"]==3 and initial["epoch"]==initial["best_epoch"]
+            assert initial["contract"]["policy"]==AUG_POLICY
+        else:
+            assert initial["stage"]==2 and initial["epoch"]==initial["best_epoch"]==10
+            assert initial["contract"]["policy"]==POLICY
         assert initial["frame_mode"]=="canonical_frame" and not initial["views_enabled"]
         source_digest=hashlib.sha256(source.read_bytes()).hexdigest()
         self.report.update(experiment="canonical_augmented_full",stage=3,stage3_authorized=True,
                            epochs=EPOCHS,steps=EPOCHS*N,train_groups=200,holdout_groups=20,
                            train_conditions=N,holdout_conditions=365,initial_checkpoint=str(source),
-                           initial_epoch=10,views_enabled=False,policy=AUG_POLICY,head_lr=HEAD_LR,
+                           initial_epoch=int(initial["epoch"]),views_enabled=False,policy=AUG_POLICY,head_lr=HEAD_LR,
                            backbone_lr=BACKBONE_LR,loss_policy="balanced_precision_recall_v1",
                            preparation_only_frame_assumed=True,evaluations=[])
         torch.manual_seed(1024);torch.cuda.manual_seed_all(1024)
@@ -128,7 +135,21 @@ class AugmentedTraining(FullOriginals):
             (heads if name.startswith(("coarse_head.","local_head.","class_capacity.","offset_fourier.","offset_capacity.")) else slow).append(p)
         opt=torch.optim.AdamW([{"params":slow,"lr":BACKBONE_LR},{"params":heads,"lr":HEAD_LR}],weight_decay=.01,betas=(.9,.95))
         gen=torch.Generator(device="cuda")
-        persistent=self.project/"outputs/training/molar6_canonical_augmented_v1"
+        if os.environ.get("TF_TRAIN_SMOKE")=="1":
+            model.train()
+            gen.manual_seed(155024)
+            self.activate(self.cases["augmented"][bank[0]["group_index"]])
+            opt.zero_grad(set_to_none=True)
+            loss,terms=self.loss(model,gen)
+            assert bool(torch.isfinite(loss))
+            loss.backward()
+            grad=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+            opt.step()
+            torch.cuda.synchronize()
+            self.emit({"event":"repaired_train_smoke_ok","loss":float(loss.detach()),"gradient_norm":float(grad),
+                       "peak_allocated_mib":torch.cuda.max_memory_allocated()/2**20,"checkpoint_written":False})
+            return
+        persistent=self.project/"outputs/training"/("molar6_repaired_continuation_v1" if continuation else "molar6_canonical_augmented_v1")
         persistent.mkdir(parents=True,exist_ok=True)
         resume=persistent/"last.pt";best_file=persistent/"best.pt"
         contract={"manifest_sha256":digest,"aug_inventory_sha256":hashlib.sha256((root/"inventory.json").read_bytes()).hexdigest(),

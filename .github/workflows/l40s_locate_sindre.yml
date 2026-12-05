@@ -1,0 +1,34 @@
+name: Locate SindrePy on L40S host
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_locate_sindre.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-locate-sindre
+  cancel-in-progress: false
+jobs:
+  locate:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 10
+    steps:
+      - name: Find existing private SindrePy checkout or credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Home candidates:"
+          find /home -maxdepth 8 \( -type f -path '*/sindre/__init__.py' -o -type d -name SindrePy -o -type d -name SindrePy-main \) -not -path '*/site-packages/*' -print 2>/dev/null | head -100 || true
+          echo "Potential package installs:"
+          find /home/elos/.conda/envs/ai/lib/python3.12/site-packages -maxdepth 2 \( -name 'sindre*' -o -name 'SindrePy*' \) -print 2>/dev/null | head -50 || true
+          echo "Project roots:"
+          find /home/elos/project -maxdepth 2 -type d -print 2>/dev/null | sort | head -100
+          echo "Git remotes for likely SindrePy dirs:"
+          for d in /home/elos/project/SindrePy /home/elos/project/sindre /home/elos/sindre /home/sindre/project/SindrePy /home/sindre/project/sindre; do
+            if [[ -d "$d/.git" ]]; then echo "$d"; git -C "$d" remote -v | sed -E 's#(https://)[^/@]+:[^/@]+@#\1***@#'; fi
+          done
+          echo "SSH key filenames only:"
+          find /home/elos/.ssh -maxdepth 1 -type f -printf '%f\n' 2>/dev/null || true
+          echo "SSH auth probe (no key material displayed):"
+          timeout 8s ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -T git@github.com 2>&1 | head -8 || true

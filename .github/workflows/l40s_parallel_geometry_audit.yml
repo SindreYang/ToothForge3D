@@ -1,0 +1,116 @@
+name: L40S parallel canonical geometry audit
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_parallel_geometry_audit.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: l40s-parallel-geometry-audit
+  cancel-in-progress: false
+jobs:
+  geometry:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        fdi: [16, 26, 36, 46]
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 30
+    env:
+      AUDIT_FDI: ${{ matrix.fdi }}
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+    steps:
+      - name: Read-only geometry and margin audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
+          nvidia-smi --query-gpu=name,uuid --format=csv,noheader | grep L40S
+          cd /home/elos/project/ToothForge3D
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import collections, hashlib, json, os
+          from pathlib import Path
+          import numpy as np
+          from scipy.spatial import cKDTree
+          root = Path.cwd()
+          ds = root / "datasets"
+          manifest = (ds / "augmented_manifest.json").read_bytes()
+          sidecar = json.loads((ds / "molar6_220.json").read_text())
+          assert sidecar["manifest_sha256"] == hashlib.sha256(manifest).hexdigest()
+          mapping = {int(r["source_index"]): int(r["index"]) for r in sidecar["records"]}
+          assert len(mapping) == len(set(mapping.values())) == 220
+          fdi = int(os.environ["AUDIT_FDI"])
+          rows = [r for r in json.loads(manifest) if r["mode"] == "full" and int(r["fdi"]) == fdi]
+          assert len(rows) == 55 and collections.Counter(r["split"] for r in rows) == {"train": 50, "val": 5}
+          def resolve(value):
+              p = Path(value)
+              for prefix in ("/home/sindre/project/ToothForge3D/", "/home/yx/code/ToothForge3D/"):
+                  if str(p).startswith(prefix):
+                      return root / str(p)[len(prefix):]
+              return p
+          def dist(a, b):
+              d = cKDTree(b).query(a)[0]
+              return {"p95_mm": float(np.percentile(d, 95)), "max_mm": float(d.max())}
+          failures = []
+          stats = []
+          for row in rows:
+              try:
+                  source = int(row["source_index"])
+                  p = resolve(row["path"])
+                  q = resolve(row.get("adapted") or ".")
+                  if not q.is_file():
+                      q = p.parent.parent / "adapted" / f"{mapping[source]:03d}.npz"
+                  with np.load(p, allow_pickle=False) as z:
+                      v, faces, original = z["vertices"], z["faces"], z["margin"]
+                  with np.load(q, allow_pickle=False) as z:
+                      adapted = z["margin"]
+                  assert v.ndim == 2 and v.shape[1] == 3 and np.isfinite(v).all()
+                  assert faces.ndim == 2 and faces.shape[1] == 3 and len(faces) > 0
+                  assert np.issubdtype(faces.dtype, np.integer) and faces.min() >= 0 and faces.max() < len(v)
+                  assert original.shape == adapted.shape == (128, 3) and np.isfinite(original).all() and np.isfinite(adapted).all()
+                  edges = np.sort(np.concatenate([faces[:, [0,1]], faces[:, [1,2]], faces[:, [2,0]]]), axis=1)
+                  e, counts = np.unique(edges, axis=0, return_counts=True)
+                  boundary = v[np.unique(e[counts == 1])]
+                  assert len(boundary) > 0, "missing open mesh boundary"
+                  result = {"source_index": source, "split": row["split"],
+                            "original_to_adapted": dist(original, adapted),
+                            "adapted_to_original": dist(adapted, original),
+                            "boundary_to_original": dist(boundary, original),
+                            "boundary_to_adapted": dist(boundary, adapted),
+                            "original_to_boundary": dist(original, boundary),
+                            "adapted_to_boundary": dist(adapted, boundary)}
+                  stats.append(result)
+                  print("GEOMETRY_AUDIT", json.dumps(result, allow_nan=False))
+              except Exception as exc:
+                  failures.append(int(row["source_index"]))
+                  print("GEOMETRY_ERROR", int(row["source_index"]), type(exc).__name__, str(exc))
+          print("GEOMETRY_SUMMARY", json.dumps({"fdi": fdi, "checked": len(stats), "errors": failures,
+              "boundary_to_adapted_p95_over_1mm": sum(s["boundary_to_adapted"]["p95_mm"] > 1 for s in stats),
+              "boundary_to_original_p95_over_1mm": sum(s["boundary_to_original"]["p95_mm"] > 1 for s in stats)}))
+          assert len(stats) == 55 and not failures
+          PY
+  environment:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 15
+    steps:
+      - name: Read-only installed environment and runner identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
+          nvidia-smi --query-gpu=name,uuid,driver_version,memory.total,memory.used --format=csv
+          nvidia-smi --query-gpu=name --format=csv,noheader | grep L40S
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import sys, torch, o_voxel
+          import o_voxel._C
+          print("PYTHON", sys.executable, "TORCH", torch.__version__, "CUDA", torch.version.cuda)
+          print("OVOXEL", o_voxel._C.__file__)
+          PY

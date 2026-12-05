@@ -1,0 +1,131 @@
+name: Verify installed SindrePy and molar6 runtime on L40S
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_installed_sindre_smoke.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-installed-sindre-smoke
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 20
+    steps:
+      - name: Verify ai environment, L40S, LMDB, manifests, and checkpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=/home/elos/project/ToothForge3D
+          cd "$project"
+          echo "HOST=$(hostname)"
+          echo "RUNNER=$RUNNER_NAME"
+          echo "PROJECT=$(pwd)"
+          git rev-parse --short HEAD || true
+          git status --short --branch || true
+          nvidia-smi --query-gpu=index,name,uuid,memory.total,memory.free,driver_version --format=csv
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1 ~ /L40S/ {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import sys, os, json, hashlib, importlib, importlib.metadata as md, tarfile, traceback
+          from pathlib import Path
+          root=Path.cwd()
+          ds=root/"datasets"
+          print("PYTHON",sys.version,sys.executable)
+          print("CUDA_VISIBLE_DEVICES",os.environ.get("CUDA_VISIBLE_DEVICES"))
+          try:
+              import torch, scipy, numpy
+              print("TORCH",torch.__version__,"TORCH_CUDA",torch.version.cuda)
+              print("SCIPY",scipy.__version__,"NUMPY",numpy.__version__)
+              print("CUDA_AVAILABLE",torch.cuda.is_available(),"CUDA_COUNT",torch.cuda.device_count())
+              if not torch.cuda.is_available() or torch.cuda.device_count()!=1: raise RuntimeError("Expected exactly one visible GPU")
+              print("CUDA_DEVICE",torch.cuda.get_device_name(0),"BF16",torch.cuda.is_bf16_supported())
+              assert "L40S" in torch.cuda.get_device_name(0), "Training GPU is not L40S"
+          except Exception:
+              traceback.print_exc(); raise
+          try:
+              import sindre
+              print("SINDRE_IMPORT_OK",getattr(sindre,"__file__",None),getattr(sindre,"__version__",None))
+              from sindre.lmdb import Reader
+              print("SINDRE_LMDB_IMPORT_OK",Reader)
+              for d in md.distributions():
+                  name=(d.metadata.get("Name") or "")
+                  if "sindre" in name.lower():
+                      print("SINDRE_DIST",name,d.version,d.locate_file(""))
+          except Exception:
+              print("SINDRE_IMPORT_FAILED")
+              traceback.print_exc()
+              raise
+          for mod in ("torch_scatter","spconv.pytorch","cumesh","o_voxel.convert","meshlib.mrmeshpy"):
+              try:
+                  m=importlib.import_module(mod);print("IMPORT_OK",mod,getattr(m,"__version__",""))
+              except Exception as e: print("IMPORT_FAIL",mod,repr(e))
+          for name in ("molar6_220.db","molar6_220.json","augmented_manifest.json","best.pt","last.pt","first_record.json","molar6_220.tar.gz"):
+              p=ds/name
+              print("FILE",name,"exists",p.is_file(),"bytes",p.stat().st_size if p.is_file() else None,
+                    "sha256",hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
+          db=ds/"molar6_220.db"
+          if not db.is_file(): raise FileNotFoundError(db)
+          from sindre.lmdb import Reader
+          with Reader(str(db)) as reader:
+              print("LMDB_COUNT",len(reader))
+              print("LMDB_META_SCHEMA",reader.get_meta("schema_version"))
+              print("LMDB_META_FILTER",reader.get_meta("filter_fdi"))
+              first=reader[0]
+              print("LMDB_FIRST_KEYS",sorted(first.keys()))
+              print("LMDB_FIRST_FDI",first.get("target_fdi"),(first.get("design_mesh") or {}).get("fdi"))
+              counts={16:0,26:0,36:0,46:0}
+              bad=[]
+              for i in range(len(reader)):
+                  rec=reader[i]
+                  fdi=rec.get("target_fdi")
+                  if fdi is None and isinstance(rec.get("design_mesh"),dict): fdi=rec["design_mesh"].get("fdi")
+                  try: fdi=int(fdi)
+                  except Exception: bad.append(i);continue
+                  if fdi in counts: counts[fdi]+=1
+                  else: bad.append((i,fdi))
+              print("LMDB_FDI_COUNTS",counts,"BAD",bad[:10],"BAD_COUNT",len(bad))
+              if len(reader)!=220 or bad or set(counts)!={16,26,36,46}: raise RuntimeError("LMDB record count or FDI audit failed")
+          sidecar=json.loads((ds/"molar6_220.json").read_text())
+          print("SIDECAR_COUNTS",sidecar.get("source_count"),sidecar.get("selected_count"),len(sidecar.get("records",[])))
+          manifest_path=ds/"augmented_manifest.json"
+          rows=json.loads(manifest_path.read_text())
+          groups={}
+          for r in rows: groups.setdefault(r["group"],[]).append(r)
+          print("MANIFEST_ROWS",len(rows),"GROUPS",len(groups))
+          print("MANIFEST_SPLITS",{s:sum(1 for rr in groups.values() if rr[0]["split"]==s) for s in ("train","val")})
+          print("MANIFEST_FDI",{f:sum(1 for rr in groups.values() if rr[0]["fdi"]==f) for f in (16,26,36,46)})
+          digest=hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+          print("MANIFEST_SIDECAR_HASH_MATCH",digest==sidecar.get("manifest_sha256"))
+          prefix="/home/sindre/project/ToothForge3D/"
+          def localize(s):
+              return str(root / s[len(prefix):]) if isinstance(s,str) and s.startswith(prefix) else s
+          for key in ("path","adapted"):
+              vals=[localize(r.get(key)) for r in rows if r.get(key)]
+              exists=sum(Path(x).is_file() for x in vals)
+              print("MANIFEST_PATHS",key,"total",len(vals),"exists",exists,"sample",vals[:2])
+          restored=root/"outputs/regression/runs/46387404988-1/molar6"
+          for sub in ("cases","adapted","conditions"):
+              p=restored/sub
+              print("RESTORED",sub,"exists",p.is_dir(),"npz",len(list(p.glob("*.npz"))) if p.is_dir() else 0)
+          arc=ds/"molar6_220.tar.gz"
+          if arc.is_file():
+              with tarfile.open(arc,"r:gz") as t:
+                  names=t.getnames()
+                  print("ARCHIVE_ENTRIES",len(names),"SAMPLE",names[:12])
+          for ck in ("best.pt","last.pt"):
+              p=ds/ck
+              if p.is_file():
+                  obj=torch.load(p,map_location="cpu",weights_only=False)
+                  print("CHECKPOINT",ck,"type",type(obj).__name__,"keys",list(obj)[:40] if isinstance(obj,dict) else None)
+                  if isinstance(obj,dict):
+                      for k in ("epoch","best_epoch","stage","architecture","experiment","global_step","step","config"):
+                          if k in obj: print("CHECKPOINT_META",ck,k,str(obj[k])[:1000])
+                      state=obj.get("model",obj.get("state_dict"))
+                      if isinstance(state,dict):
+                          print("CHECKPOINT_TENSORS",ck,len(state),"sample",[(k,tuple(v.shape)) for k,v in list(state.items())[:16] if hasattr(v,"shape")])
+          PY

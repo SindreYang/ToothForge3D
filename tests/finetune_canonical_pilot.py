@@ -14,14 +14,15 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from sindre.lmdb import Reader
 from tests.audit_ai_conditions import get_geometry,corrected_inputs
-from tests.molar6_fdg_data import AUG_RUN,SOURCE,load_molar6_case
+from tests.molar6_fdg_data import load_molar6_case
+from tests.canonical_data_paths import get_manifest_path, get_source_index_map, resolve_db_index
 from tests.finetune_fdg_pilot import Pilot
 from tests.run_wide_fdg_500 import WideFDGModel,create_light_fdg_model
 from tests.compare_wide_fdg_checkpoints import read_checkpoint,write_mesh,write_ply
 
 class CanonicalPilot(Pilot):
     def prepare_pair(self,e,raw,row):
-        original=load_molar6_case(self,e,evaluation=True)
+        original=e if "sample" in e else load_molar6_case(self,e,evaluation=True)
         self.activate(original)
         audit,geom=get_geometry(raw,row)
         frame=geom["frame"]
@@ -158,13 +159,14 @@ class CanonicalPilot(Pilot):
         self.report.update(experiment="paired_canonical_last500",epochs=30,train_groups=20,holdout_groups=20,
                            steps_per_arm=600,arms=["old_frame","canonical_frame"],views_enabled=False,
                            head_lr=3e-4,backbone_lr=3e-5,stage2_authorized=False,frames={},arms_results={},capacity_policy="preserve_limits_count_failed_cases")
-        manifest=json.loads((self.project/"outputs/regression/runs"/AUG_RUN/"molar6/augmented_manifest.json").read_text())
+        manifest=json.loads(get_manifest_path(self.project).read_text())
         mapping={r["path"]:r for r in manifest if r["mode"]=="full"}
         self.cases={"old_frame":{},"canonical_frame":{}}
-        with Reader(str(SOURCE)) as reader:
+        source_map=get_source_index_map(self.source)
+        with Reader(str(self.source)) as reader:
             for e in bank+hold:
                 row=mapping[e["original_path"]]
-                old,new,transform=self.prepare_pair(e,reader[int(row["source_index"])],row)
+                old,new,transform=self.prepare_pair(e,reader[resolve_db_index(row["source_index"],source_map)],row)
                 k=e["group_index"]
                 self.cases["old_frame"][k]=old;self.cases["canonical_frame"][k]=new
                 self.report["frames"][str(k)]=transform

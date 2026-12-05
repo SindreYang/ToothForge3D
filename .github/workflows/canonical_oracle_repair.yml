@@ -1,0 +1,51 @@
+name: Canonical FDG oracle repair
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - tests/repair_canonical_oracle.py
+      - .github/workflows/canonical_oracle_repair.yml
+permissions:
+  contents: read
+concurrency:
+  group: canonical-oracle-repair
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    if: github.repository == 'SindreYang/ToothForge3D'
+    runs-on: [self-hosted, Linux, X64, monitor]
+    timeout-minutes: 30
+    env:
+      LOCAL_PROJECT: ${{ vars.TOOTHFORGE_LOCAL_PROJECT }}
+      PYTHONUNBUFFERED: "1"
+      PYTHONUTF8: "1"
+      MPLBACKEND: Agg
+    steps:
+      - name: Require independent monitoring runner
+        run: |
+          test "$RUNNER_NAME" = runner-toothforge3d-wsl2-rtx4060-02
+      - uses: actions/checkout@v4
+        with:
+          path: monitor_code
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: cc46cb032764cc53f47d0d1703bf3e27f19f8c13
+          path: training_code
+          persist-credentials: false
+      - name: Repair candidate GT flags in isolated outputs (read only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="${LOCAL_PROJECT:-/home/sindre/project/ToothForge3D}"
+          export TF_PROJECT="$project"
+          export TF_DB="$project/datasets/全牙_5.db"
+          export TF_RESULTS="$project/outputs/regression/runs/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          dep="$project/outputs/regression/dependencies/5c872863b8ae96464a8924356cac12337db1445c"
+          test -f "$dep/.source-sha"
+          test -x "$project/.venv/bin/python"
+          export PYTHONPATH="$GITHUB_WORKSPACE/training_code:$dep"
+          umask 077
+          mkdir -p "$TF_RESULTS"
+          cd "$GITHUB_WORKSPACE/training_code"
+          "$project/.venv/bin/python" -u "$GITHUB_WORKSPACE/monitor_code/tests/repair_canonical_oracle.py" | tee "$TF_RESULTS/oracle_repair.log"

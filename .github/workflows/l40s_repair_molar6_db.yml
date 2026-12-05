@@ -1,0 +1,147 @@
+name: Repair compact molar6 database index contract
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_repair_molar6_db.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-molar6-db-repair
+  cancel-in-progress: false
+jobs:
+  repair:
+    if: github.repository == 'SindreYang/ToothForge3D'
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 45
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      TF_PROJECT: /home/elos/project/ToothForge3D
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rebuild versioned database in verified legacy adapted-file order
+        shell: bash
+        run: |
+          set -euo pipefail
+          nvidia-smi --query-gpu=name --format=csv,noheader | grep L40S
+          echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
+          cd "$GITHUB_WORKSPACE"
+          exec 9>"$TF_PROJECT/datasets/.molar6-db-repair.lock"
+          flock -n 9
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import hashlib, json, os, shutil
+          from collections import Counter
+          from pathlib import Path
+          import numpy as np
+          from scipy.spatial import cKDTree
+          from sindre.lmdb import Reader, Writer
+          from tests.export_molar6_220 import verify
+          root = Path(os.environ["TF_PROJECT"])
+          ds = root / "datasets"
+          src = ds / "molar6_220.db"
+          sidecar = json.loads(src.with_suffix(".json").read_text())
+          manifest_bytes = (ds / "augmented_manifest.json").read_bytes()
+          digest = hashlib.sha256(manifest_bytes).hexdigest()
+          assert sidecar["manifest_sha256"] == digest
+          rows = json.loads(manifest_bytes)
+          assert Counter(r["split"] for r in rows) == {"train": 3640, "val": 365}
+          full = [r for r in rows if r["mode"] == "full"]
+          old = {int(r["source_index"]): r for r in sidecar["records"]}
+          assert len(full) == len(old) == 220
+          assert len({r["group"] for r in full}) == len({r["mesh_digest"] for r in full}) == 220
+          assert set(int(r["index"]) for r in old.values()) == set(range(220))
+          assert Counter((r["split"], r["fdi"]) for r in full) == Counter({(s,f):n for s,n in (("train",50),("val",5)) for f in (16,26,36,46)})
+          canonical = {r["group"]:r for r in full}
+          for r in rows:
+              assert all(r[k] == canonical[r["group"]][k] for k in ("source_index","split","fdi","mesh_digest","path"))
+          legacy = root / "outputs/regression/runs/46387404988-1/molar6"
+          adapted = sorted((legacy / "adapted").glob("*.npz"))
+          assert [p.name for p in adapted] == [f"{i:03d}.npz" for i in range(220)]
+          def fingerprint(p):
+              h = hashlib.sha256()
+              with np.load(p, allow_pickle=False) as z:
+                  for k in ("margin", "scan", "target_points"):
+                      a = np.ascontiguousarray(z[k])
+                      assert np.isfinite(a).all()
+                      h.update(k.encode())
+                      h.update(a.dtype.str.encode())
+                      h.update(np.asarray(a.shape, dtype="<i8").tobytes())
+                      h.update(a.tobytes())
+              return h.hexdigest()
+          lookup = {}
+          for i,p in enumerate(adapted):
+              k = fingerprint(p)
+              assert k not in lookup, "ambiguous adapted file fingerprint"
+              lookup[k] = i
+          matched = {}
+          p95s = []
+          for r in full:
+              p = legacy / "cases" / Path(r["path"]).name
+              k = fingerprint(p)
+              assert k in lookup, "original case has no identical adapted payload"
+              i = lookup[k]
+              assert i not in matched, "duplicate adapted identity"
+              previous = old[int(r["source_index"])]
+              assert all(previous[x] == r[x] for x in ("source_index","group","split","fdi","mesh_digest"))
+              with np.load(p, allow_pickle=False) as a, np.load(adapted[i], allow_pickle=False) as b:
+                  for key in ("margin","scan","target_points"):
+                      assert np.array_equal(a[key], b[key]), "payload differs"
+                  v, f, m = a["vertices"], a["faces"], a["margin"]
+                  assert np.isfinite(v).all() and f.min() >= 0 and f.max() < len(v)
+                  edges = np.sort(np.concatenate([f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]]),axis=1)
+                  e,n = np.unique(edges,axis=0,return_counts=True)
+                  boundary = v[np.unique(e[n==1])]
+                  assert len(boundary)
+                  p95 = float(np.percentile(cKDTree(m).query(boundary)[0],95))
+                  assert p95 < 1.0, "original geometry audit failed"
+                  p95s.append(p95)
+              matched[i] = (r, previous, k)
+          assert set(matched) == set(range(220))
+          moved = sum(i != int(previous["index"]) for i,(_,previous,_) in matched.items())
+          print("IDENTITY_MATCH_OK", "cases",len(matched),"reordered",moved,"mean_boundary_p95_mm",float(np.mean(p95s)),"max_boundary_p95_mm",max(p95s))
+          final = ds / ("molar6_220_repaired_" + os.environ["GITHUB_RUN_ID"] + "_" + os.environ["GITHUB_RUN_ATTEMPT"])
+          staging = final.with_name("." + final.name + ".partial")
+          assert not final.exists() and not staging.exists()
+          assert shutil.disk_usage(ds).free > src.stat().st_size * 2, "insufficient disk space for safe copy"
+          staging.mkdir(mode=0o700)
+          dest = staging / "molar6_220.db"
+          records = []
+          for i in range(220):
+              row,previous,k = matched[i]
+              records.append({"index":i, **{x:row[x] for x in ("source_index","group","split","fdi","mesh_digest")},
+                              "previous_index":int(previous["index"]), "adapted_file":f"{i:03d}.npz", "condition_sha256":k})
+          meta = {**sidecar, "records":records, "index_policy":"legacy_adapted_exact_payload_v1"}
+          with Reader(str(src)) as reader:
+              assert len(reader) == 220
+              assert reader.get_meta("source_selection") == sidecar
+              writer = Writer(str(dest), map_size_limit=1024*100)
+              try:
+                  schema = reader.get_meta("schema_version")
+                  if schema is not None:
+                      writer.put_meta("schema_version",schema)
+                  writer.put_meta("source_selection",meta)
+                  for i in range(220):
+                      row,previous,_ = matched[i]
+                      raw = reader[int(previous["index"])]
+                      verify(raw,row)
+                      writer.put_sample(raw)
+              finally:
+                  writer.close()
+          dest.with_suffix(".json").write_text(json.dumps(meta,indent=2),encoding="utf-8")
+          with Reader(str(dest)) as check:
+              assert len(check) == 220 and check.get_meta("source_selection") == meta
+              for i in range(220):
+                  row,_,k = matched[i]
+                  verify(check[i],row)
+                  assert fingerprint(adapted[i]) == k
+          assert json.loads(dest.with_suffix(".json").read_text()) == meta
+          staging.rename(final)
+          print("REPAIRED_DB_VERIFIED", "records",220,"train",200,"val",20,"path",final/"molar6_220.db")
+          print("ORIGINAL_DB_UNCHANGED", "active_switch",False,"training_started",False)
+          PY

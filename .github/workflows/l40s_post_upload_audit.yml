@@ -1,0 +1,91 @@
+name: L40S post-upload data and checkpoint audit
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_post_upload_audit.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-post-upload-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 30
+    steps:
+      - name: Audit uploaded files and runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=/home/elos/project/ToothForge3D
+          cd "$project"
+          echo "RUNNER=$RUNNER_NAME"
+          git rev-parse --short HEAD || true
+          git status --short --branch || true
+          nvidia-smi --query-gpu=index,name,uuid,memory.total,memory.free,driver_version --format=csv
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1 ~ /L40S/ {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          echo "DATASET FILES"
+          ls -lah datasets
+          echo "FILE HASHES"
+          for f in datasets/molar6_220.db datasets/molar6_220.json datasets/augmented_manifest.json datasets/best.pt datasets/last.pt datasets/first_record.json datasets/molar6_220.tar.gz; do
+            if [[ -f "$f" ]]; then sha256sum "$f"; else echo "MISSING: $f"; fi
+          done
+          echo "SINDREPY SOURCE CANDIDATES"
+          find /home/elos/project -maxdepth 6 -type f -path '*/sindre/__init__.py' -not -path '*/site-packages/*' -print 2>/dev/null || true
+          echo "CONDA AI AUDIT"
+          conda_exe="$(command -v conda || true)"
+          if [[ -z "$conda_exe" ]]; then conda_exe="$HOME/miniconda3/bin/conda"; fi
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import sys,hashlib,json,tarfile,importlib,traceback
+          from pathlib import Path
+          p=Path("datasets")
+          print("PYTHON",sys.version,sys.executable)
+          for n in ("molar6_220.db","molar6_220.json","augmented_manifest.json","best.pt","last.pt","first_record.json","molar6_220.tar.gz"):
+              x=p/n
+              print("FILE",n,"exists",x.is_file(),"bytes",x.stat().st_size if x.is_file() else None)
+          arc=p/"molar6_220.tar.gz"
+          if arc.exists():
+              try:
+                  with tarfile.open(arc,"r:gz") as t:
+                      names=t.getnames()
+                      print("ARCHIVE",len(names),"first",names[:8])
+              except Exception as e: print("ARCHIVE_ERROR",repr(e))
+          try:
+              import torch
+              print("TORCH",torch.__version__,"CUDA",torch.version.cuda,"AVAILABLE",torch.cuda.is_available(),"DEVICE",torch.cuda.get_device_name(0))
+              print("BF16",torch.cuda.is_bf16_supported())
+          except Exception: traceback.print_exc()
+          for n in ("numpy","scipy","torch_scatter","spconv.pytorch","meshlib.mrmeshpy","o_voxel.convert","cumesh","trimesh"):
+              try:
+                  m=importlib.import_module(n);print("IMPORT",n,"OK",getattr(m,"__version__",""))
+              except Exception as e: print("IMPORT",n,"FAIL",repr(e))
+          manifest=p/"augmented_manifest.json";sidecar=p/"molar6_220.json"
+          if manifest.exists():
+              b=manifest.read_bytes();rows=json.loads(b);groups={}
+              for r in rows:groups.setdefault(r["group"],[]).append(r)
+              print("MANIFEST",len(rows),"groups",len(groups),"sha256",hashlib.sha256(b).hexdigest())
+              print("MANIFEST_SPLITS",{k:sum(r["split"]==k for r in rows) for k in ("train","val")})
+              print("MANIFEST_FDI",{str(f):sum(1 for rs in groups.values() if rs[0]["fdi"]==f) for f in (16,26,36,46)})
+          if sidecar.exists():
+              meta=json.loads(sidecar.read_text())
+              print("SIDECAR",meta.get("source_count"),meta.get("selected_count"),len(meta.get("records",[])),meta.get("manifest_sha256"))
+              print("SIDECAR_SPLIT_FDI",{f"{s}-{f}":sum(r["split"]==s and r["fdi"]==f for r in meta.get("records",[])) for s in ("train","val") for f in (16,26,36,46)})
+              if manifest.exists():print("MANIFEST_HASH_MATCH",hashlib.sha256(manifest.read_bytes()).hexdigest()==meta.get("manifest_sha256"))
+          try:import torch
+          except Exception:torch=None
+          for ck in ("best.pt","last.pt"):
+              x=p/ck
+              if x.exists() and torch is not None:
+                  try:
+                      obj=torch.load(x,map_location="cpu",weights_only=False)
+                      print("CHECKPOINT",ck,"type",type(obj).__name__,"keys",list(obj)[:40] if isinstance(obj,dict) else None)
+                      if isinstance(obj,dict):
+                          for k in ("epoch","best_epoch","stage","architecture","experiment","global_step","loss_policy","config"):
+                              if k in obj:print("CHECKPOINT_META",ck,k,str(obj[k])[:1000])
+                          sd=obj.get("model",obj.get("state_dict"))
+                          if isinstance(sd,dict):print("STATE",ck,"tensors",len(sd),"first",[(k,tuple(v.shape)) for k,v in list(sd.items())[:12] if hasattr(v,"shape")])
+                  except Exception as e:print("CHECKPOINT_ERROR",ck,repr(e))
+          PY

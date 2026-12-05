@@ -1,0 +1,49 @@
+name: Restore original molar6 case assets on L40S
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_restore_molar6_assets.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-restore-molar6-assets
+  cancel-in-progress: false
+jobs:
+  restore:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 15
+    steps:
+      - name: Validate and restore the 220 original case NPZ assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=/home/elos/project/ToothForge3D
+          cd "$project"
+          archive=datasets/molar6_220.tar.gz
+          test -s "$archive"
+          listing="$(mktemp)"
+          trap 'rm -f "$listing"' EXIT
+          tar -tzf "$archive" > "$listing"
+          python - "$listing" <<'PY'
+          import sys
+          from pathlib import PurePosixPath
+          p=PurePosixPath("outputs/regression/runs/46387404988-1/molar6")
+          names=[x.strip() for x in open(sys.argv[1]) if x.strip()]
+          assert names and all(not PurePosixPath(x).is_absolute() and ".." not in PurePosixPath(x).parts for x in names)
+          assert all(PurePosixPath(x)==p or p in PurePosixPath(x).parents for x in names), "unexpected archive path"
+          print("archive entries:",len(names))
+          print("case NPZ:",sum(x.startswith(str(p)+"/cases/") and x.endswith(".npz") for x in names))
+          print("adapted NPZ:",sum(x.startswith(str(p)+"/adapted/") and x.endswith(".npz") for x in names))
+          PY
+          dest=outputs/regression/runs/46387404988-1/molar6
+          if [[ ! -d "$dest" ]]; then
+            tar -xzf "$archive" -C "$project"
+            echo "EXTRACTED"
+          else
+            echo "DESTINATION_ALREADY_EXISTS"
+          fi
+          echo "RESTORED CONTENTS"
+          find "$dest" -maxdepth 2 -type f -printf '%P %s bytes\n' | sort | head -40
+          echo "CASE NPZ COUNT: $(find "$dest/cases" -maxdepth 1 -type f -name '*.npz' 2>/dev/null | wc -l)"
+          du -sh "$dest"

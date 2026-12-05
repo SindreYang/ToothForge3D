@@ -1,0 +1,201 @@
+name: L40S prepare verified repaired molar6 dataset
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_repaired_canonical_prepare.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-repaired-canonical-prepare
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'SindreYang/ToothForge3D'
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 7200
+    env:
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      TF_PROJECT: /home/elos/project/ToothForge3D/outputs/migration/molar6_db_47305182737_1
+      TF_DB: /home/elos/project/ToothForge3D/datasets/molar6_220_repaired_47305182737_1/molar6_220.db
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare isolated project paths and validate repaired database
+        shell: bash
+        run: |
+          set -euo pipefail
+          original=/home/elos/project/ToothForge3D
+          test -f "$TF_DB"
+          test -f "${TF_DB%.db}.json"
+          mkdir -p "$TF_PROJECT/datasets" "$TF_PROJECT/outputs/regression/runs/46387404988-1"
+          for file in augmented_manifest.json best.pt last.pt; do
+            test -s "$original/datasets/$file"
+            ln -sfn "$original/datasets/$file" "$TF_PROJECT/datasets/$file"
+          done
+          test -d "$original/outputs/regression/runs/46387404988-1/molar6"
+          ln -sfn "$original/outputs/regression/runs/46387404988-1/molar6" "$TF_PROJECT/outputs/regression/runs/46387404988-1/molar6"
+          echo "TF_RESULTS=$TF_PROJECT/outputs/regression/runs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+          cd "$GITHUB_WORKSPACE"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          import numpy as np
+          from sindre.lmdb import Reader
+          from tests.export_molar6_220 import verify
+          from tests.canonical_data_paths import get_manifest_path,resolve_project_path,get_adapted_case_path,get_source_index_map
+          project=Path(os.environ["TF_PROJECT"])
+          db=Path(os.environ["TF_DB"])
+          manifest=get_manifest_path(project).read_bytes()
+          meta=json.loads(db.with_suffix(".json").read_text())
+          assert meta["index_policy"]=="legacy_adapted_exact_payload_v1"
+          assert meta["manifest_sha256"]==hashlib.sha256(manifest).hexdigest()
+          full=[r for r in json.loads(manifest) if r["mode"]=="full"]
+          mapping=get_source_index_map(db)
+          assert len(full)==len(mapping)==220 and set(mapping.values())==set(range(220))
+          with Reader(str(db)) as reader:
+              assert len(reader)==220 and reader.get_meta("source_selection")==meta
+              for row in full:
+                  verify(reader[mapping[int(row["source_index"])]],row)
+                  with np.load(resolve_project_path(project,row["path"]),allow_pickle=False) as a, np.load(get_adapted_case_path(project,row,mapping),allow_pickle=False) as b:
+                      for key in ("margin","scan","target_points"):
+                          assert np.array_equal(a[key],b[key]),key
+          print("REPAIRED_INPUT_CONTRACT_OK cases=220")
+          PY
+      - name: CPU MeshFix watertight references (independent auxiliary output)
+        id: watertight_aux
+        continue-on-error: true
+        shell: bash
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          # Install only the native dependency into an isolated, reusable CPU stage site.
+          # Never replace packages in the shared ai training environment.
+          native="$TF_PROJECT/dependencies/sindre-bind-2.0.0-cp312"
+          mkdir -p "$TF_PROJECT/dependencies"
+          exec 8>"$TF_PROJECT/dependencies/.meshfix-install.lock"
+          flock -w 300 8
+          if [[ ! -f "$native/.verified" ]]; then
+            staging="$(mktemp -d "$TF_PROJECT/dependencies/.meshfix-XXXXXX")"
+            trap 'rm -rf "$staging"' EXIT
+            "$conda_exe" run --no-capture-output -n ai python -m pip --isolated install --only-binary=:all: --no-deps --index-url https://pypi.org/simple --target "$staging" 'sindre-bind==2.0.0'
+            PYTHONPATH="$staging" "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import numpy as np
+          from sindre_bind.geometry.meshfix import mesh_fix
+          from sindre.utils3d import fix_mesh_by_sindrebind
+          v=np.array([[0,0,0],[1,0,0],[0,1,0],[0,0,1]],dtype=float)
+          f=np.array([[0,2,1],[0,1,3],[1,2,3],[2,0,3]],dtype=np.int64)
+          rv,rf=fix_mesh_by_sindrebind(v,f)
+          assert len(rv)>0 and len(rf)>0
+          print("MESHFIX_NATIVE_SMOKE_OK")
+          PY
+            touch "$staging/.verified"
+            test ! -e "$native"
+            mv "$staging" "$native"
+            trap - EXIT
+          fi
+          flock -u 8
+          export PYTHONPATH="$native${PYTHONPATH:+:$PYTHONPATH}"
+          "$conda_exe" run --no-capture-output -n ai python -u -c 'from sindre_bind.geometry.meshfix import mesh_fix; print("MESHFIX_NATIVE_IMPORT_OK")'
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.prepare_watertight_aux
+      - name: Report auxiliary repair status independently of open-crown training
+        if: always()
+        shell: bash
+        env:
+          AUX_OUTCOME: ${{ steps.watertight_aux.outcome }}
+        run: |
+          echo "WATERTIGHT_AUX_OUTCOME=$AUX_OUTCOME"
+          if [[ "$AUX_OUTCOME" != success ]]; then
+            echo "::warning::Watertight references incomplete. Excluded from training; original verified open targets remain unchanged."
+          fi
+      - name: GPU-isolated canonical preparation and geometry oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA L40S" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          lock="/home/elos/project/ToothForge3D/datasets/.gpu-${gpu}.lock"
+          exec 9>"$lock"
+          flock -w 1800 9
+          for i in $(seq 1 60); do
+            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+            [[ -z "$active" ]] && break
+            echo "L40S_BUSY: waiting for existing workloads, without stopping them"
+            nvidia-smi -i "$gpu" --query-compute-apps=pid,used_gpu_memory --format=csv,noheader
+            sleep 30
+          done
+          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+          echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u -c 'import torch,o_voxel; assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0); print("L40S_RUNTIME_OK",torch.__version__,o_voxel.__file__)'
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.prepare_canonical_full
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          p=Path(os.environ["TF_PROJECT"])
+          sha=hashlib.sha256((p/"datasets/augmented_manifest.json").read_bytes()).hexdigest()
+          inv=json.loads((p/"outputs/training/molar6_canonical_original_cache_v1"/sha[:16]/"inventory.json").read_text())
+          assert inv["complete"] and not inv["errors"] and inv["train_groups"]==200 and inv["holdout_groups"]==20
+          print("CANONICAL_BASE_VERIFIED cases=220")
+          PY
+      - name: Generate and verify all augmentation conditions
+        shell: bash
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.prepare_canonical_augmentations
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          p=Path(os.environ["TF_PROJECT"])
+          sha=hashlib.sha256((p/"datasets/augmented_manifest.json").read_bytes()).hexdigest()
+          inv=json.loads((p/"outputs/training/molar6_canonical_aug_cache_v1"/sha[:16]/"inventory.json").read_text())
+          assert inv["complete"] and inv["train_conditions"]==3640 and inv["holdout_conditions"]==365
+          assert len(inv["entries"])==len({(e["group_index"],e["slot"]) for e in inv["entries"]})==4005
+          train={e["group_index"] for e in inv["entries"] if e["split"]=="train"}
+          val={e["group_index"] for e in inv["entries"] if e["split"]=="holdout"}
+          assert len(train)==200 and len(val)==20 and not train&val
+          print("CANONICAL_AUG_VERIFIED train=3640 val=365 total=4005 training_started=False")
+          PY
+      - name: Strict one-step training smoke and continuation from verified Best
+        shell: bash
+        env:
+          TF_TRAIN_EPOCHS: "500"
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA L40S" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          lock="/home/elos/project/ToothForge3D/datasets/.gpu-${gpu}.lock"
+          exec 9>"$lock"
+          flock -w 1800 9
+          for i in $(seq 1 60); do
+            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+            [[ -z "$active" ]] && break
+            echo "L40S_BUSY: waiting for other compute processes"
+            sleep 30
+          done
+          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+          export TF_CONTINUE_BEST="$TF_PROJECT/datasets/best.pt"
+          test -s "$TF_CONTINUE_BEST"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python -u -c 'import torch; assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)'
+          TF_RESULTS="$TF_RESULTS/smoke" TF_TRAIN_SMOKE=1 "$conda_exe" run --no-capture-output -n ai python -u -m tests.train_canonical_augmentations
+          echo "SMOKE_PASSED_START_CONTINUATION"
+          "$conda_exe" run --no-capture-output -n ai python -u -m tests.train_canonical_augmentations

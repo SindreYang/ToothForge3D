@@ -1,0 +1,43 @@
+name: Inspect molar6 restored paths
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_molar6_path_audit.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-molar6-path-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 10
+    steps:
+      - name: Inspect extracted case and manifest paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /home/elos/project/ToothForge3D
+          root=outputs/regression/runs/46387404988-1/molar6
+          echo "CASE COUNT $(find "$root/cases" -maxdepth 1 -type f -name '*.npz' | wc -l)"
+          echo "ADAPTED COUNT $(find "$root/adapted" -maxdepth 1 -type f -name '*.npz' | wc -l)"
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          "$conda_exe" run --no-capture-output -n ai python - <<'PY'
+          import json, pathlib, collections, hashlib
+          p=pathlib.Path("datasets/augmented_manifest.json")
+          rows=json.loads(p.read_text())
+          print("ROWS",len(rows),"GROUPS",len({r["group"] for r in rows}))
+          for r in rows[:5]:
+              print("ROW", {k:r.get(k) for k in ("group","source_index","fdi","split","mode","path","adapted","condition_digest")})
+          paths=[r["adapted"] for r in rows]
+          print("ADAPTED_UNIQUE",len(set(paths)))
+          print("ADAPTED_EXIST",sum(pathlib.Path(x).exists() for x in set(paths)))
+          print("ADAPTED_MISSING_SAMPLE",[x for x in sorted(set(paths)) if not pathlib.Path(x).exists()][:5])
+          casepaths=[r["path"] for r in rows if r["mode"]=="full"]
+          print("CASE_PATHS",len(casepaths),"EXIST",sum(pathlib.Path(x).exists() for x in casepaths))
+          print("CASE_PATH_SAMPLE",casepaths[:3])
+          print("ADAPTED_BASENAMES",collections.Counter(pathlib.Path(x).name for x in paths).most_common(5))
+          meta=json.loads(pathlib.Path("datasets/molar6_220.json").read_text())
+          print("DB_MAPPING",meta["selected_count"],meta["source_count"],meta["records"][0],meta["records"][-1])
+          PY

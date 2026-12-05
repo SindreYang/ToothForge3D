@@ -1,0 +1,211 @@
+name: Rebuild O-Voxel SM89 and verify real crown decode
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_ovoxel_sm89_rebuild.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-ovoxel-sm89-rebuild
+  cancel-in-progress: false
+jobs:
+  rebuild:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 60
+    steps:
+      - name: Sync source without touching local data or checkpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /home/elos/project/ToothForge3D
+          echo "PROJECT_BEFORE=$(git rev-parse --short HEAD)"
+          tracked_dirty="$(git status --porcelain --untracked-files=no)"
+          if [[ -n "$tracked_dirty" ]]; then
+            echo "REFUSING_TO_OVERWRITE_MODIFIED_TRACKED_FILES"
+            printf '%s\n' "$tracked_dirty"
+            exit 1
+          fi
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            case "$path" in
+              datasets/*|outputs/*|wheels/*|.venv/*|__pycache__/*) ;;
+              *) echo "UNEXPECTED_UNTRACKED_FILE=$path"; exit 1 ;;
+            esac
+          done < <(git ls-files --others --exclude-standard)
+          remote="$(git remote get-url origin)"
+          case "$remote" in
+            *github.com/SindreYang/ToothForge3D.git|git@github.com:SindreYang/ToothForge3D.git) ;;
+            *) echo "UNEXPECTED_ORIGIN"; exit 1 ;;
+          esac
+          git fetch --no-tags origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          echo "PROJECT_AFTER=$(git rev-parse --short HEAD)"
+      - name: Build isolated O-Voxel wheel with SM 8.9 and verify real FDI16 decode
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=/home/elos/project/ToothForge3D
+          cd "$project"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1 ~ /L40S/ {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          export CUDA_LAUNCH_BLOCKING=1
+          export CUDA_HOME=/usr/local/cuda-12.8
+          export PATH="$CUDA_HOME/bin:$PATH"
+          export TORCH_CUDA_ARCH_LIST=8.9
+          export BUILD_TARGET=cuda
+          export MAX_JOBS=1
+          export CMAKE_BUILD_PARALLEL_LEVEL=1
+          export NVCC_PREPEND_FLAGS="--threads 1"
+          export OMP_NUM_THREADS=1
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          test -x "$py"
+          "$CUDA_HOME/bin/nvcc" --version
+          "$py" - <<'PY'
+          import torch,sys,importlib.util,site
+          print("PYTHON",sys.version,sys.executable)
+          print("TORCH",torch.__version__,"CUDA",torch.version.cuda)
+          print("GPU",torch.cuda.get_device_name(0),"CAPABILITY",torch.cuda.get_device_capability(0))
+          print("TORCH_ARCH_LIST",torch.cuda.get_arch_list())
+          print("SITE",site.getsitepackages())
+          assert torch.cuda.get_device_capability(0)==(8,9)
+          assert torch.cuda.is_available()
+          import wheel
+          print("WHEEL_BUILD_SUPPORT",wheel.__version__)
+          PY
+          tmp="/tmp/toothforge3d-ovoxel-sm89-$GITHUB_RUN_ID"
+          mkdir -p "$tmp/wheels" "$tmp/candidate-site" "$tmp/logs"
+          site_dir="$("$py" -c 'import site; print(site.getsitepackages()[0])')"
+          old_so="$("$py" -c 'import o_voxel._C; print(o_voxel._C.__file__)')"
+          echo "OLD_OVOXEL_SO=$old_so"
+          sha256sum "$old_so" | tee "$tmp/logs/old-sha256.txt"
+          "$py" - <<'PY'
+          import importlib.metadata as md
+          for d in md.distributions():
+              n=d.metadata.get("Name","")
+              if "voxel" in n.lower(): print("OLD_OVOXEL_DIST",n,d.version,d.locate_file(""))
+          PY
+          if "$CUDA_HOME/bin/cuobjdump" --version >/dev/null 2>&1; then
+            "$CUDA_HOME/bin/cuobjdump" --list-elf "$old_so" >"$tmp/logs/old-elf.txt" 2>&1 || true
+            echo "OLD_BINARY_ARCHS"
+            cat "$tmp/logs/old-elf.txt"
+          else
+            echo "CUOBJDUMP_UNAVAILABLE"
+          fi
+          # Build the same pinned upstream source in /tmp. The installed package is not changed yet.
+          src="$tmp/TRELLIS.2"
+          git init -q "$src"
+          git -C "$src" remote add origin https://github.com/microsoft/TRELLIS.2.git
+          git -C "$src" -c http.version=HTTP/1.1 fetch --no-tags --depth=1 origin 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          git -C "$src" checkout --detach FETCH_HEAD
+          git -C "$src" submodule sync --recursive
+          git -C "$src" -c http.version=HTTP/1.1 submodule update --init --recursive --jobs 1
+          test -d "$src/o-voxel/third_party/eigen"
+          cd "$src/o-voxel"
+          "$py" setup.py bdist_wheel --dist-dir "$tmp/wheels" 2>&1 | tee "$tmp/logs/build.log"
+          wheel_file="$(find "$tmp/wheels" -maxdepth 1 -name 'o_voxel-*.whl' -print -quit)"
+          test -n "$wheel_file"
+          echo "CANDIDATE_WHEEL=$wheel_file"
+          sha256sum "$wheel_file" | tee "$tmp/logs/candidate-sha256.txt"
+          echo "NVCC_ARCH_FLAGS"
+          grep -E -- '-gencode|compute_89|sm_89|TORCH_CUDA_ARCH_LIST' "$tmp/logs/build.log" | tail -n 30 || true
+          "$py" -m pip install --no-deps --no-compile --target "$tmp/candidate-site" "$wheel_file"
+          candidate_so="$(find "$tmp/candidate-site/o_voxel" -maxdepth 1 -name '_C*.so' -print -quit)"
+          test -n "$candidate_so"
+          echo "CANDIDATE_OVOXEL_SO=$candidate_so"
+          if "$CUDA_HOME/bin/cuobjdump" --version >/dev/null 2>&1; then
+            "$CUDA_HOME/bin/cuobjdump" --list-elf "$candidate_so" >"$tmp/logs/candidate-elf.txt" 2>&1 || true
+            echo "CANDIDATE_BINARY_ARCHS"
+            cat "$tmp/logs/candidate-elf.txt"
+          fi
+          # Convert one real, manifest-mapped FDI16 case to FDG using the installed CPU voxelizer.
+          cd "$project"
+          "$py" -u - <<'PY'
+          import json, numpy as np, torch
+          from pathlib import Path
+          from sindre.lmdb import Reader
+          from process import DentalCase
+          from tests.audit_ai_conditions import get_geometry
+          from src.utils import CrownFDG, FDGConfig
+          root=Path.cwd(); ds=root/"datasets"
+          manifest=json.loads((ds/"augmented_manifest.json").read_text())
+          row=next(r for r in manifest if r["mode"]=="full" and r["split"]=="train" and int(r["fdi"])==16)
+          sidecar=json.loads((ds/"molar6_220.json").read_text())
+          selected={int(r["source_index"]):int(r["index"]) for r in sidecar["records"]}
+          p=Path(row["path"])
+          old="/home/sindre/project/ToothForge3D/"
+          if str(p).startswith(old): p=root/str(p)[len(old):]
+          if not p.is_file(): raise FileNotFoundError(p)
+          with Reader(str(ds/"molar6_220.db")) as db: raw=db[selected[int(row["source_index"])]]
+          dental=DentalCase(raw)
+          if dental.target_fdi!=16: raise RuntimeError(f"Wrong mapped FDI: {dental.target_fdi}")
+          with np.load(p,allow_pickle=False) as z:
+              v=np.asarray(z["vertices"],np.float32); f=np.asarray(z["faces"],np.int64); margin=np.asarray(z["margin"],np.float32)
+          _,geom=get_geometry(raw,{**row,"path":str(p)})
+          if geom["frame"] is None: raise RuntimeError("Missing canonical frame")
+          frame=np.asarray(geom["frame"],np.float64); origin=np.asarray(geom["margin"],np.float64).mean(0)
+          canonical_v=((v.astype(np.float64)-origin)@frame).astype(np.float32)
+          canonical_margin=((margin.astype(np.float64)-origin)@frame).astype(np.float32)
+          converter=CrownFDG(FDGConfig(resolution=128,padding_ratio=0.08))
+          fdg=converter.get_fdg(canonical_v,f,canonical_margin,cut_closed=False)
+          np.savez_compressed("/tmp/toothforge3d-ovoxel-sm89-"+__import__("os").environ["GITHUB_RUN_ID"]+"/fdg_case.npz",
+              coords=np.asarray(fdg["coords"],np.int32),dual_offsets=np.asarray(fdg["dual_offsets"],np.float32),
+              intersected=np.asarray(fdg["intersected"],np.uint8),center_mm=np.asarray(fdg["center_mm"],np.float32),
+              scale_mm=np.asarray(fdg["scale_mm"],np.float32),resolution=np.asarray(fdg["resolution"],np.int32))
+          print("REAL_FDG_READY","source_index",row["source_index"],"db_index",selected[int(row["source_index"])],
+                "fdi",dental.target_fdi,"coords",fdg["coords"].shape,"path",p)
+          PY
+          # Candidate is loaded in a fresh process so the existing installed package cannot shadow it.
+          PYTHONPATH="$tmp/candidate-site:$project" "$py" -u - <<'PY'
+          import os,numpy as np,torch
+          from pathlib import Path
+          import o_voxel
+          from src.utils import CrownFDG,FDGConfig
+          run=os.environ["GITHUB_RUN_ID"]
+          p=Path("/tmp")/f"toothforge3d-ovoxel-sm89-{run}"/"fdg_case.npz"
+          with np.load(p,allow_pickle=False) as z:
+              fdg={k:z[k] for k in z.files}
+          fdg["resolution"]=int(fdg["resolution"])
+          print("CANDIDATE_PACKAGE",o_voxel.__file__)
+          print("CANDIDATE_EXTENSION",o_voxel._C.__file__)
+          converter=CrownFDG(FDGConfig(resolution=fdg["resolution"],padding_ratio=0.08))
+          v,f=converter.get_mesh(fdg)
+          torch.cuda.synchronize()
+          assert v.ndim==2 and v.shape[1]==3 and len(v)>0
+          assert f.ndim==2 and f.shape[1]==3 and len(f)>0
+          assert torch.isfinite(v).all()
+          print("CANDIDATE_REAL_DECODE_OK","vertices",tuple(v.shape),"faces",tuple(f.shape),
+                "finite",bool(torch.isfinite(v).all()),"device",torch.cuda.get_device_name(0))
+          PY
+          # Candidate passed. Back up the old installation before replacing only O-Voxel.
+          backup="$tmp/old-install"
+          mkdir -p "$backup"
+          cp -a "$site_dir/o_voxel" "$backup/o_voxel"
+          shopt -s nullglob
+          old_dist=("$site_dir"/o_voxel-*.dist-info)
+          for p in "${old_dist[@]}"; do cp -a "$p" "$backup/"; done
+          "$py" -m pip install --no-deps --no-cache-dir --force-reinstall "$wheel_file"
+          if ! "$py" -u - <<'PY'
+          import os,numpy as np,torch,o_voxel
+          from pathlib import Path
+          from src.utils import CrownFDG,FDGConfig
+          p=Path("/tmp")/f"toothforge3d-ovoxel-sm89-{os.environ['GITHUB_RUN_ID']}"/"fdg_case.npz"
+          with np.load(p,allow_pickle=False) as z: fdg={k:z[k] for k in z.files}
+          fdg["resolution"]=int(fdg["resolution"])
+          print("INSTALLED_PACKAGE",o_voxel.__file__)
+          print("INSTALLED_EXTENSION",o_voxel._C.__file__)
+          v,f=CrownFDG(FDGConfig(resolution=fdg["resolution"],padding_ratio=0.08)).get_mesh(fdg)
+          torch.cuda.synchronize()
+          assert len(v)>0 and len(f)>0 and torch.isfinite(v).all()
+          print("INSTALLED_REAL_DECODE_OK","vertices",tuple(v.shape),"faces",tuple(f.shape))
+          PY
+          then
+            echo "Installed candidate failed; restoring previous O-Voxel package."
+            rm -rf "$site_dir/o_voxel" "$site_dir"/o_voxel-*.dist-info
+            cp -a "$backup/o_voxel" "$site_dir/"
+            for p in "$backup"/o_voxel-*.dist-info; do [[ -e "$p" ]] && cp -a "$p" "$site_dir/"; done
+            exit 1
+          fi
+          echo "OVOXEL_SM89_REBUILD_AND_REAL_CASE_TEST_PASSED"

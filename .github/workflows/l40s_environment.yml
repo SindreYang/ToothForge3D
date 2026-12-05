@@ -1,0 +1,66 @@
+name: L40S environment readiness
+on:
+  push:
+    branches: [monitor/canonical-training]
+    paths:
+      - .github/workflows/l40s_environment.yml
+permissions:
+  contents: read
+concurrency:
+  group: l40s-environment
+  cancel-in-progress: false
+jobs:
+  readiness:
+    runs-on: [self-hosted, Linux, X64, l40s-prepare]
+    timeout-minutes: 10
+    steps:
+      - name: Inspect existing environment without installing
+        shell: bash
+        run: |
+          set -eo pipefail
+          project=/home/elos/project/ToothForge3D
+          test -d "$project"
+          cd "$project"
+          echo "Runner: $RUNNER_NAME"
+          nvidia-smi --query-gpu=index,name,uuid,memory.total,memory.free,driver_version --format=csv
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1 ~ /L40S/ {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          echo "Selected L40S UUID: $gpu"
+          df -h "$project"
+          free -h
+          command -v nvcc && nvcc --version || true
+          conda_exe="$(command -v conda || true)"
+          if [[ -z "$conda_exe" ]]; then
+            for root in "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniforge3" "$HOME/mambaforge" /opt/conda /opt/miniconda3; do
+              if [[ -x "$root/bin/conda" ]]; then conda_exe="$root/bin/conda"; break; fi
+            done
+          fi
+          if [[ -z "$conda_exe" ]]; then
+            conda_exe="$(find "$HOME" -maxdepth 4 -type f -path '*/bin/conda' -print -quit 2>/dev/null || true)"
+          fi
+          test -n "$conda_exe"
+          "$conda_exe" env list
+          "$conda_exe" run --no-capture-output -n ai python -u - <<'PY'
+          import sys, importlib, json, os
+          from pathlib import Path
+          print("Python:",sys.version,"executable:",sys.executable)
+          for name in ("torch","torchvision","torchaudio","numpy","scipy","einops","tqdm","addict","lmdb","msgpack","sindre","sindre.lmdb","sindre.utils3d","torch_scatter","spconv.pytorch","sindre.ai.vision3d.pointcloud_utils.point_transformerV3","sindre.ai.vision2d.dinov3_utils","meshlib.mrmeshpy","o_voxel.convert","cumesh","trimesh","src.model","src.utils","process.process"):
+              try:
+                  module=importlib.import_module(name)
+                  print(json.dumps({"module":name,"status":"ok","version":str(getattr(module,"__version__","")),"file":str(getattr(module,"__file__",""))}),flush=True)
+              except Exception as exc:
+                  print(json.dumps({"module":name,"status":"failed","error":str(exc)}),flush=True)
+          try:
+              import torch
+              print("Torch CUDA:",torch.version.cuda,"available:",torch.cuda.is_available(),"device count:",torch.cuda.device_count())
+              assert torch.cuda.device_count()==1
+              assert "L40S" in torch.cuda.get_device_name(0)
+              x=torch.ones((128,128),device="cuda")
+              print("L40S CUDA operation:",float((x@x).mean()),"BF16:",torch.cuda.is_bf16_supported())
+          except Exception as exc:
+              print("CUDA test failed:",repr(exc))
+          for name in ("molar6_220.tar.gz","molar6_220.db","molar6_220.json","best.pt"):
+              p=Path("datasets")/name
+              print("Data file:",name,"bytes:",p.stat().st_size if p.is_file() else "not yet present")
+          PY

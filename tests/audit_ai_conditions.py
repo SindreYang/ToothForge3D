@@ -14,7 +14,8 @@ from sindre.lmdb import Reader
 from sindre.utils3d.sindremesh import SindreMesh
 from sindre.utils3d.core.dental.utils import convert_fdi2idx
 from process.process import normalize_record
-from tests.molar6_fdg_data import AUG_RUN,SOURCE,load_molar6_case
+from tests.molar6_fdg_data import load_molar6_case
+from tests.canonical_data_paths import get_manifest_path, get_source_index_map, resolve_db_index
 from tests.finetune_fdg_pilot import Pilot
 from tests.run_wide_fdg_500 import WideFDGModel,create_light_fdg_model
 from tests.compare_wide_fdg_checkpoints import read_checkpoint,write_mesh,write_ply
@@ -107,15 +108,16 @@ def corrected_inputs(cond,geom,fdi):
 
 class Audit(Pilot):
     def run(self):
-        manifest=json.loads((self.project/"outputs/regression/runs"/AUG_RUN/"molar6/augmented_manifest.json").read_text())
+        manifest=json.loads(get_manifest_path(self.project).read_text())
         rows=[r for r in manifest if r["mode"]=="full"]
         assert len(rows)==220
         mapping={r["path"]:r for r in rows}
         bank,hold=self.get_bank()
         self.report.update(experiment="ai_condition_audit",training=False,stage2_authorized=False,audit=[],comparisons=[])
-        with Reader(str(SOURCE)) as reader:
+        source_map=get_source_index_map(self.source)
+        with Reader(str(self.source)) as reader:
             for k,r in enumerate(rows):
-                row,_=get_geometry(reader[int(r["source_index"])],r)
+                row,_=get_geometry(reader[resolve_db_index(r["source_index"],source_map)],r)
                 self.report["audit"].append(row)
                 if (k+1)%20==0:self.emit({"event":"ai_frame_audit_progress","cases":k+1})
         summary={}
@@ -138,11 +140,11 @@ class Audit(Pilot):
         assert step==1820000
         model.load_state_dict(weights,strict=True);del weights,base
         entries=hold+[next(e for e in bank if e["fdi"]==f) for f in (16,26,36,46)]
-        with torch.no_grad(),Reader(str(SOURCE)) as reader:
+        with torch.no_grad(),Reader(str(self.source)) as reader:
             for e in entries:
                 case=load_molar6_case(self,e,evaluation=True);self.activate(case)
                 row=mapping[e["original_path"]]
-                _,geom=get_geometry(reader[int(row["source_index"])],row)
+                _,geom=get_geometry(reader[resolve_db_index(row["source_index"],source_map)],row)
                 cond={k:v.clone() for k,v in self.condition.items()}
                 assert np.allclose(cond["margin_line"][0].cpu().numpy(),geom["margin"],atol=1e-4)
                 fixed,added,detail=corrected_inputs(cond,geom,e["fdi"])

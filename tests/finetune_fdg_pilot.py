@@ -13,7 +13,8 @@ import torch.nn.functional as F
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from tests.compare_wide_fdg_checkpoints import read_checkpoint, write_mesh, write_ply
-from tests.molar6_fdg_data import AUG_RUN, load_molar6_case
+from tests.molar6_fdg_data import load_molar6_case
+from tests.canonical_data_paths import get_manifest_path
 from tests.run_wide_fdg_500 import MultiCaseExperiment, WideFDGModel, create_light_fdg_model
 
 class Pilot(MultiCaseExperiment):
@@ -27,7 +28,7 @@ class Pilot(MultiCaseExperiment):
         self.output.mkdir(parents=True,exist_ok=True)
 
     def get_bank(self):
-        manifest=self.project/"outputs/regression/runs"/AUG_RUN/"molar6/augmented_manifest.json"
+        manifest=get_manifest_path(self.project)
         groups=defaultdict(list)
         for row in json.loads(manifest.read_text()):
             groups[row["group"]].append(row)
