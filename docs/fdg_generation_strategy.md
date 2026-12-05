@@ -218,3 +218,8 @@ A run 47484779297 job 145592548001 success；UTC 08:40:46 日志 V4_FULL50_COMPL
 
 用户要求基于B组几何监督扩大训练并最大化效率。只读数据与硬件盘点 run 47503683438 已通过：当前 /home/elos/project/ToothForge3D/datasets 仅存在 molar6_220.db 原库和同一220例修复库，不是440个独立病例；未在项目datasets及/home/elos/project/datasets发现额外可用大规模LMDB。A/B原实验均完成50轮，原best存在。L40S空闲45020MiB，4090空闲22843MiB，磁盘剩余7.0T。扩大真实病例训练尚未启动，禁止把旋转/增强重复计为新病例或把验证病例重新混入训练。保留B原最优权重和官方Decoder，原32维latent及256³分辨率、512宽8层、BF16+PTv3 FP32、纯Geometry+Structure监督不变。
 提交 ea922b1、f0b861e 新增 tests/benchmark_v4_b_throughput.py 与 v4_b_throughput.yml，run 47503758028，两个Runner分别锁L40S/4090，已核验低显存远程桌面进程允许共存，不抢其他训练。用原B best及1024条确定性真实训练条件子集做端到端完整forward、几何反传、梯度裁剪及fused AdamW更新。测试batch4/8/16/24/32（L40S追加48/64）及Decoder activation checkpoint开关，4步预热20步计时，记录真实samples/s、P50/P95步耗时、峰值allocated/reserved、有限loss及非零几何梯度，显存保留15%余量后按实测吞吐选择配置。每配置独立恢复原B best，不保存试验模型，不污染原训练。双卡先各自单卡benchmark，不未经实测承诺DDP收益。新大库需实际挂载/传输并校验真实FDI、病例级去重和划分、开放冠及真实颈缘，再进入可恢复的批量FDG缓存与训练；沿用B权重时保留原latent归一化统计或作显式等价迁移。未确认新增病例数据来源及训练性能结果，不宣称已经完成扩大训练。
+
+
+### B组碎片化隔离验收
+
+用户现场查看：gt_support_pred_latent.ply、predicted.ply 破碎；intersect_support_gt_latent.ply、oracle_vae.ply 有少量孔洞但形态可用。三病例隔离 run 47505015238 已 success，16/26/36牙各1例，六种原始输出无修复。真实参考和 native FDG、oracle VAE 各3/3单连通；oracle VAE surface P95 分别0.031400/0.023437/0.026593mm；真实latent加预测/真实support交集连通体1/1/2，最大面积比100%/100%/99.9978%，P95 0.089105/0.460713/0.040517mm；真实support加B预测latent产生381/431/508个面连通体，最大面积比18.67%/5.61%/7.39%；全预测产生423/507/612个连通体，最大面积比6.10%/6.83%/7.25%。说明B预测latent是已隔离出的主要碎片化来源：即使提供正确support仍破碎。交集测试排除了假阳性support，不能据此认为结构分支已无问题。官方VAE本身仍存在孔洞/边界缺陷，不能称为临床验收通过。下一步建议保留V4架构和冻结官方decoder，对比直接latent监督与geometry辅助的联合监督C组，并先以真实独立病例网格连续性门禁筛选；尚未实施C组，不应继续盲目扩大B纯几何监督训练。结果目录 /home/elos/project/ToothForge3D/outputs/regression/runs/v4-b-isolation-47505015238-1/。
