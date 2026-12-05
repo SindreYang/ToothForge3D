@@ -2,7 +2,7 @@
 Hard support/subdivision/intersection decisions remain discrete; the original
 B structural losses supervise those decisions. All 16 views each optimizer step.
 """
-import json,os,random,math
+import json,os,random,math,time
 from pathlib import Path
 import numpy as np
 import torch
@@ -19,6 +19,7 @@ from tests.prepare_v4_full50_cache import get_paths,save_json
 from tests.audit_trellis_shape_vae import write_ply
 from tests.pilot_v4_d_watertight import evaluate
 from tests.train_v4_bc50 import get_batch,geometry_batch,support_loss,save_checkpoint
+from tests.benchmark_v4_b2_batch import render as render_fast, CHUNK, ORIGINAL
 
 SIZE=256
 VIEWS=16
@@ -104,7 +105,8 @@ def images(folder,values):
 def main():
     root,digest,rows,unique=get_paths()
     project=Path(os.environ["TF_PROJECT"]);out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
-    assert torch.cuda.device_count()==1 and "RTX 4090" in torch.cuda.get_device_name(0)
+    assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)
+    assert CHUNK==16 and not ORIGINAL
     steps=5000;mode="views"
     source=project/"outputs/regression/runs/v4-b2-views-47526659917-1/views"
     source_report=json.loads((source/"report.json").read_text())
@@ -112,16 +114,17 @@ def main():
     assert source_report["manifest_sha256"]==digest
     resume_path=out/"last.pt"
     previous=json.loads((out/"report.json").read_text()) if resume_path.is_file() else None
-    report={"phase":"init","mode":mode,"steps":steps,"views":VIEWS,"size":SIZE,"history":[],"complete":False,"errors":[],"source_run":47526659917,"source_step":2000,"source_checkpoint":str(source/"last.pt"),"source_rng_saved":False}
+    report={"phase":"init","mode":mode,"steps":steps,"views":VIEWS,"size":SIZE,"history":[],"complete":False,"errors":[],"source_run":47526659917,"source_step":2000,"source_checkpoint":str(source/"last.pt"),"source_rng_saved":False,"gpu":"NVIDIA L40S","batch":8,"rendered_conditions_per_step":2}
     if previous is not None:
-        assert previous["mode"]==mode and previous["source_step"]==2000 and previous["manifest_sha256"]==digest
+        assert previous["mode"]==mode and previous["source_step"]==2000 and previous["manifest_sha256"]==digest and previous["batch"]==8
         report=previous
         report.update(phase="init",complete=False)
     def save():save_json(out/"report.json",report)
     save()
     row=next(r for r in rows if r["split"]=="train" and r["slot"]==0)
-    same=[r for r in rows if r["split"]=="train" and r["cache_key"]==row["cache_key"]][:4]
-    assert len(same)==4
+    same=[r for r in rows if r["split"]=="train" and r["cache_key"]==row["cache_key"]][:8]
+    assert len(same)>=4
+    n_unique=len(same)
     with np.load(row["target"],allow_pickle=False) as t:v=t["vertices"];f=t["faces"];m=t["margin_line"]
     with np.load(root/(row["cache_key"]+".npz"),allow_pickle=False) as t:
         fdg={k:t[k] for k in ("coords","dual_offsets","intersected","center_mm","scale_mm","resolution")}
@@ -150,7 +153,7 @@ def main():
     start=int(resumed["step"])
     assert resumed["mode"]==mode and 2000<=start<=steps
     if previous is None:assert start==2000
-    else:assert resumed["manifest_sha256"]==digest
+    else:assert resumed["manifest_sha256"]==digest and resumed["batch"]==8
     torch.testing.assert_close(resumed["latent_mean"],mean.cpu(),rtol=0,atol=0)
     torch.testing.assert_close(resumed["latent_std"],std.cpu(),rtol=0,atol=0)
     model.load_state_dict(resumed["model"],strict=True)
@@ -163,18 +166,19 @@ def main():
     print("B2_RESUMED",start,"optimizer_restored",True,"rng_restored","rng" in resumed,flush=True)
     del resumed
     torch.set_float32_matmul_precision("high")
-    batch,support,target,ts=get_batch(same,conditions,targets,np.arange(4))
+    batch,support,target,ts=get_batch(same,conditions,targets,np.arange(8)%n_unique)
+    eval_batch,eval_support,eval_target,_=get_batch(same,conditions,targets,np.arange(4))
     center=torch.as_tensor(fdg["center_mm"],device="cuda",dtype=torch.float32);scale=float(fdg["scale_mm"])
     rv=(torch.as_tensor(v,device="cuda",dtype=torch.float32)-center)/scale
     rf=torch.as_tensor(f,device="cuda",dtype=torch.long)
     cam=cameras()
     with torch.no_grad():gt=render(rv,rf,cam,False)
     images(out/"reference_views",gt);write_ply(out/"reference.ply",v,f)
-    report.update(phase="train",source_index=row["source_index"],manifest_sha256=digest,normal_orientation="unsigned cosine, common object frame",view_scope="all 16 on one rotating condition of batch4; free discrete topology")
+    report.update(phase="train",source_index=row["source_index"],manifest_sha256=digest,normal_orientation="unsigned cosine, common object frame",view_scope="16 views on two rotating conditions of batch8; free discrete topology",distinct_conditions=n_unique,rendered_conditions_per_step=2,batch=8)
     def inspect(step):
         model.eval()
-        with torch.no_grad(),torch.autocast(device_type="cuda",dtype=torch.bfloat16):logits,pred=model(batch)
-        x=metrics(logits,pred,support,target,mean,std);x["step"]=step
+        with torch.no_grad(),torch.autocast(device_type="cuda",dtype=torch.bfloat16):logits,pred=model(eval_batch)
+        x=metrics(logits,pred,eval_support,eval_target,mean,std);x["step"]=step
         try:
             c,p=model.get_sparse(logits[:1],pred[:1],mean,std)
             dv,df=vae.decode_latent(c,p,resolution=RESOLUTION,center_mm=fdg["center_mm"],scale_mm=scale)
@@ -186,16 +190,23 @@ def main():
         except Exception as e:x["decode_error"]=str(e)
         report["history"].append(x);save();print("B2_FIT",json.dumps(x,allow_nan=False),flush=True)
     if not report["history"]:inspect(start)
+    timings=[]
     for step in range(start+1,steps+1):
+        torch.cuda.synchronize();started=time.perf_counter()
         model.train();opt.zero_grad(set_to_none=True)
         with torch.autocast(device_type="cuda",dtype=torch.bfloat16):logits,pred=model(batch)
         base,terms=support_loss(logits,support)
         geo,parts=geometry_batch(decoder,pred,mean,std,ts,support)
         loss=base+geo;terms.update(parts)
         if mode=="views":
-            vv,ff=free_mesh(model,decoder,logits,pred,mean,std,(step-1)%4)
-            imgs=render(vv,ff,cam,True)
-            view,vt=loss_views(imgs,gt);loss=loss+view;terms.update(vt)
+            parts_list=[]
+            for index in ((step-1)%4,4+(step+1)%4):
+                vv,ff=free_mesh(model,decoder,logits,pred,mean,std,index)
+                imgs=render_fast(vv,ff,cam,True)
+                _,parts=loss_views(imgs,gt);parts_list.append(parts)
+            vt={name:torch.stack([p[name] for p in parts_list]).mean() for name in parts_list[0]}
+            view=vt["view_mask"]+10*vt["view_depth"]+vt["view_normal"]
+            loss=loss+view;terms.update(vt)
             if step==start+1:
                 grads={}
                 for name,term in vt.items():
@@ -206,12 +217,13 @@ def main():
                 print("B2_VIEW_GRADIENT_OK",json.dumps(grads),flush=True)
         assert torch.isfinite(loss)
         loss.backward();torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True);opt.step()
+        torch.cuda.synchronize();timings.append(time.perf_counter()-started)
         if step==start+1 or step%25==0 or step==steps:
-            report["latest"]={"step":step,"loss":float(loss.detach()),**{k:float(w.detach()) for k,w in terms.items()},"peak_mib":torch.cuda.max_memory_allocated()/2**20};save()
+            report["latest"]={"step":step,"loss":float(loss.detach()),**{k:float(w.detach()) for k,w in terms.items()},"peak_mib":torch.cuda.max_memory_allocated()/2**20,"reserved_mib":torch.cuda.max_memory_reserved()/2**20,"mean_step_seconds":float(np.mean(timings[-25:])),"samples_per_second":8/float(np.mean(timings[-25:]))};save()
             print("B2_PROGRESS",json.dumps(report["latest"]),flush=True)
         if step%500==0 or step==steps:
             inspect(step)
-            save_checkpoint(out/"last.pt",{"model":model.state_dict(),"step":step,"optimizer":opt.state_dict(),"latent_mean":mean.cpu(),"latent_std":std.cpu(),"mode":mode,"manifest_sha256":digest,"rng":{"python":random.getstate(),"numpy":np.random.get_state(),"torch":torch.get_rng_state(),"cuda":torch.cuda.get_rng_state()}})
+            save_checkpoint(out/"last.pt",{"model":model.state_dict(),"step":step,"optimizer":opt.state_dict(),"latent_mean":mean.cpu(),"latent_std":std.cpu(),"mode":mode,"batch":8,"manifest_sha256":digest,"rng":{"python":random.getstate(),"numpy":np.random.get_state(),"torch":torch.get_rng_state(),"cuda":torch.cuda.get_rng_state()}})
     report["complete"]=True;report["phase"]="complete";save()
     print("B2_COMPLETE",mode,json.dumps(report["history"][-1]),flush=True)
 
