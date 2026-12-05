@@ -61,7 +61,9 @@ def guided_geometry_multi(decoder,pred,mean,std,ts,support,indices):
 
 
 def main():
-    assert torch.cuda.device_count()==1 and "RTX 4090" in torch.cuda.get_device_name(0)
+    arm=os.environ["TF_B4_ARM"];assert arm in ("late","full")
+    expected_gpu="RTX 4090" if arm=="late" else "L40S"
+    assert torch.cuda.device_count()==1 and expected_gpu in torch.cuda.get_device_name(0)
     gate()
     root,digest,rows,unique=get_paths()
     project=Path(os.environ["TF_PROJECT"]);out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
@@ -78,7 +80,7 @@ def main():
     official=json.loads((Path(os.environ["TF_OFFICIAL_ROOT"])/"configs/scvae/shape_vae_next_dc_f16c32_fp16.json").read_text())["trainer"]["args"]
     for k,w in {"lambda_vertice":.01,"lambda_intersected":.1,"lambda_subdiv":.1,"lambda_mask":1,"lambda_depth":10,"lambda_normal":1}.items():assert official[k]==w
     checkpoint=out/"last.pt"
-    report={"phase":"load_cache","mode":"late","epochs":EPOCHS,"steps_per_epoch":steps_per_epoch,"batch":BATCH,
+    report={"phase":"load_cache","mode":arm,"epochs":EPOCHS,"steps_per_epoch":steps_per_epoch,"batch":BATCH,
             "train_cases":200,"validation_cases":20,"train_conditions":len(train),"validation_conditions":len(val),
             "history":[],"errors":[],"complete":False,"manifest_sha256":digest,
             "weights":{**WEIGHTS,"subdivision_each":SUB_WEIGHT,"support_bce":1.,"support_dice":.5},
@@ -106,7 +108,7 @@ def main():
     for block in decoder.modules():
         if hasattr(block,"use_checkpoint"):block.use_checkpoint=True
     for name,p in decoder.named_parameters():
-        p.requires_grad_(name.startswith(("blocks.2.","blocks.3.","blocks.4.","output_layer.")))
+        p.requires_grad_(arm=="full" or name.startswith(("blocks.2.","blocks.3.","blocks.4.","output_layer.")))
     trainable=[(n,p) for n,p in decoder.named_parameters() if p.requires_grad]
     assert trainable and decoder.blocks[2][-1].to_subdiv.weight.requires_grad and decoder.blocks[3][-1].to_subdiv.weight.requires_grad
     masters=[torch.nn.Parameter(p.detach().float().clone()) for _,p in trainable]
@@ -114,7 +116,7 @@ def main():
     opt=torch.optim.AdamW([{"params":mp,"lr":1e-4,"weight_decay":.01},
                            {"params":masters,"lr":1e-5,"weight_decay":0.}],fused=True)
     names=[n for n,p in trainable]
-    contract={"arm":"late","source_sha256":source_sha,"manifest_sha256":digest,"epochs":EPOCHS,"batch":BATCH,
+    contract={"arm":arm,"source_sha256":source_sha,"manifest_sha256":digest,"epochs":EPOCHS,"batch":BATCH,
               "renderer":"B3-NV","decoder_revision":"75fbf0183001ed9876c8dbb35de6b68552ee08bd",
               "trainable_names":names,"model_lr":1e-4,"decoder_lr":1e-5,
               "commit":os.environ.get("GITHUB_SHA","local"),"render_conditions_per_batch":2,"view_weights":WEIGHTS,"seed":SEED}
@@ -122,7 +124,7 @@ def main():
     assert torch.equal(mean.cpu(),torch.tensor(stats["mean"],dtype=torch.float32))
     assert torch.equal(std.cpu(),torch.tensor(stats["std"],dtype=torch.float32))
     scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(opt,T_max=EPOCHS,eta_min=0.)
-    start_epoch=1;start_step=0;loss_scale=16.;stable_steps=0;overflow_count=0;best=None;running={}
+    start_epoch=1;start_step=0;loss_scale=16.;stable_steps=0;overflow_count=0;best=None;running={};view_seen={k:False for k in ("view_mask","view_depth","view_normal")}
     if checkpoint.is_file():
         state=torch.load(checkpoint,map_location="cpu",weights_only=False)
         assert state["contract"]==contract,"checkpoint experiment mismatch"
@@ -132,7 +134,7 @@ def main():
         start_epoch=state["epoch"];start_step=state["next_step"];running=state["running"];best=state["best"]
         loss_scale=state["loss_scale"];stable_steps=state["stable_steps"];overflow_count=state["overflow_count"]
         random.setstate(state["rng"]["python"]);np.random.set_state(state["rng"]["numpy"]);torch.set_rng_state(state["rng"]["torch"]);torch.cuda.set_rng_state(state["rng"]["cuda"])
-        report=state["report"];del state
+        report=state["report"];view_seen=report.get("view_gradient_seen",view_seen);del state
     report.update(phase="train",contract={k:v for k,v in contract.items() if k!="trainable_names"},
                   trainable_decoder_parameters=sum(p.numel() for _,p in trainable),total_decoder_parameters=sum(p.numel() for p in decoder.parameters()),
                   resume_epoch=start_epoch,resume_step=start_step)
@@ -213,13 +215,23 @@ def main():
                         assert float(imgs[0].detach()[imgs[3]].mean())>.9
                 terms.update(vterms);loss=base+geo+sum(WEIGHTS[k]*w for k,w in vterms.items())
                 assert torch.isfinite(loss)
-                if epoch==1 and step==0 and attempt==0:
+                if epoch==1 and step<25 and not all(view_seen.values()):
                     gradients={}
                     for k,w in vterms.items():
-                        g=torch.autograd.grad(w,pred,retain_graph=True)[0]
-                        assert torch.isfinite(g).all() and g.abs().sum()>0,k
-                        gradients[k]=float(g.float().norm())
+                        if view_seen[k]:continue
+                        vg=torch.autograd.grad(w,[v for v,_ in meshes],retain_graph=True,allow_unused=True)
+                        vertex_finite=all(g is None or bool(torch.isfinite(g).all()) for g in vg)
+                        vertex_norm=sum(float(g.float().norm()) for g in vg if g is not None)
+                        assert vertex_finite,(k,"nonfinite vertex gradient")
+                        g=torch.autograd.grad(w*loss_scale,pred,retain_graph=True)[0]
+                        finite=bool(torch.isfinite(g).all())
+                        norm_value=float(g.float().norm()/loss_scale) if finite else None
+                        gradients[k]={"vertex_norm":vertex_norm,"latent_norm":norm_value,"scale":loss_scale,"finite":finite}
+                        if finite and norm_value>0 and vertex_norm>0:view_seen[k]=True
                     report["view_gradient_norms"]=gradients
+                    report["view_gradient_seen"]=view_seen.copy()
+                    print("B4_MULTI_VIEW_DIAGNOSTIC",epoch,step+1,json.dumps(gradients),flush=True)
+                    if step==24:assert all(view_seen.values()),view_seen
                 (loss*loss_scale).backward()
                 for p in mp:
                     if p.grad is not None:p.grad.div_(loss_scale)
@@ -228,7 +240,7 @@ def main():
                 if bool(torch.stack([torch.isfinite(p.grad).all() for p in active]).all()):
                     first=epoch==1 and step==0
                     if first:
-                        heads={n:m for n,m in zip(names,masters,strict=True) if n.endswith("to_subdiv.weight")}
+                        heads={n:m for n,m in zip(names,masters,strict=True) if n.startswith(("blocks.2.","blocks.3.")) and n.endswith("to_subdiv.weight")}
                         assert len(heads)==2 and all(m.grad is not None and m.grad.abs().sum()>0 for m in heads.values())
                         before={n:m.detach().clone() for n,m in heads.items()}
                     norm=torch.nn.utils.clip_grad_norm_(active,1.,error_if_nonfinite=True);opt.step()
