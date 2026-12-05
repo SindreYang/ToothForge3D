@@ -1,0 +1,78 @@
+name: V4 A latent 50 epochs safe L40S scheduling
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_a_resume.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+# Supersede only the original paired workflow: B is complete, A is blocked
+# before its first optimization step. Preserve all unrelated workloads.
+concurrency:
+  group: v4-full50
+  cancel-in-progress: true
+jobs:
+  latent:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 1440
+    env:
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      TF_V4_MODE: latent
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      SPARSE_CONV_BACKEND: flex_gemm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 95c740aa8be0b112204e5b34f3e4db0c6a52ca6e
+          persist-credentials: false
+      - name: Train identical A arm without treating remote desktop as another training job
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 95c740aa8be0b112204e5b34f3e4db0c6a52ca6e
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2"
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-full50-latent-$GITHUB_RUN_ID"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          mkdir -p "$TF_RESULTS"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA L40S" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          export TF_GPU_UUID="$gpu"
+          exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
+          flock -w 7200 9
+          # Never terminate any process. Permit only the exact diagnosed remote
+          # desktop executable, with a bounded context and abundant headroom.
+          "$py" - <<'PY'
+          import os, subprocess, time
+          gpu=os.environ["TF_GPU_UUID"]
+          allowed="/usr/lib/sindredesklite/sindredesklite"
+          def query(fields,kind):
+              return subprocess.check_output(["nvidia-smi","-i",gpu,f"--query-{kind}={fields}","--format=csv,noheader,nounits"],text=True).strip()
+          stable=0
+          for _ in range(240):
+              free,util=map(int,query("memory.free,utilization.gpu","gpu").split(","))
+              rows=[r.strip().split(",",2) for r in query("pid,used_memory,process_name","compute-apps").splitlines() if r.strip()]
+              safe=free>=32768 and util<=10
+              total=0
+              for row in rows:
+                  try:
+                      pid,mem,name=[x.strip() for x in row]
+                      mem=int(mem)
+                      total+=mem
+                      safe=safe and name==allowed and os.readlink(f"/proc/{int(pid)}/exe")==allowed and mem<=1024
+                  except (ValueError,OSError):
+                      safe=False
+              safe=safe and total<=1024
+              print("A_GPU_GUARD",{"free_mib":free,"util":util,"context_mib":total,"processes":len(rows),"safe":safe},flush=True)
+              stable=stable+1 if safe else 0
+              if stable>=3:break
+              time.sleep(2 if safe else 30)
+          else:raise RuntimeError("L40S has an unknown or active GPU workload; preserve it")
+          PY
+          "$py" -u -m tests.train_v4_full50
