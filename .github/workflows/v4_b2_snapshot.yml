@@ -1,4 +1,4 @@
-name: B2 live speed and gradient snapshot
+name: B2 5000-step live training snapshot
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
@@ -24,17 +24,18 @@ jobs:
           import json,os
           from pathlib import Path
           root=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"
-          for prefix in ("v4-b2-views-47526659917","v4-b2-throughput-47526500852","v4-b2-throughput-47526683994"):
+          for prefix in ("v4-b2-views-47526659917","v4-b2-5000-47530876513","v4-b2-5000-47528036528"):
               dirs=sorted(root.glob(prefix+"-*"))
               if not dirs:
                   print("B2_SNAPSHOT",prefix,"output directory pending",flush=True);continue
               for d in dirs:
                   paths=sorted(d.glob("*/report.json"))
+                  if (d/"report.json").is_file():paths.append(d/"report.json")
                   if not paths:print("B2_SNAPSHOT",d.name,"report pending",flush=True)
                   for p in paths:
                       try:r=json.loads(p.read_text())
                       except (OSError,ValueError) as e:
                           print("B2_SNAPSHOT_READ_ERROR",p.parent.name,str(e),flush=True);continue
                       history=r.get("history",[])
-                      print("B2_SNAPSHOT",json.dumps({"run":d.name,"arm":p.parent.name,"modified_utc":p.stat().st_mtime,**{k:r.get(k) for k in ("phase","complete","errors","latest","view_gradient_norms","renderer_equivalence","samples_per_second","views_per_second","peak_allocated_mib","peak_reserved_mib","mean_step_seconds")},"last_inspection":history[-1] if history else None,"checkpoint_exists":(p.parent/"last.pt").is_file()}),flush=True)
+                      print("B2_SNAPSHOT",json.dumps({"run":d.name,"arm":p.parent.name,"modified_utc":p.stat().st_mtime,**{k:r.get(k) for k in ("phase","complete","errors","latest","view_gradient_norms","renderer_equivalence","samples_per_second","views_per_second","peak_allocated_mib","peak_reserved_mib","mean_step_seconds","resume_step","distinct_conditions","batch")},"last_inspection":history[-1] if history else None,"checkpoint_exists":(p.parent/"last.pt").is_file()}),flush=True)
           PY
