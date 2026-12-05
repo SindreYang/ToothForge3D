@@ -1,4 +1,4 @@
-name: V4 B4-C full encoder decoder generator joint training
+name: V4 B4-C full VAE batch8 accelerated resume
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
@@ -8,11 +8,11 @@ permissions:
   contents: read
 concurrency:
   group: v4-b4-full-vae50
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   diagnose:
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 360
+    timeout-minutes: 1440
     env:
       TF_GPU_NAME: NVIDIA L40S
       TF_VIEW_CHUNK: "16"
@@ -36,47 +36,15 @@ jobs:
           test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
           export TF_OFFICIAL_ROOT="$src"
           export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
-          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-b4-full-vae50-$GITHUB_RUN_ID"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-b4-full-vae50-47542104357"
           export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
-          mkdir -p "$TF_RESULTS"
+          test -s "$TF_RESULTS/last.pt"
+          export TF_B4_RESUME_REQUIRED=1
           echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
           gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' -v wanted="$TF_GPU_NAME" '$1==wanted {print $2}')"
           test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
           export CUDA_VISIBLE_DEVICES="$gpu"
           exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
-          # Supersede only the previously authorized decoder-only B4-C job.
-          # Never stop B4-B or any other process. Keep its artifacts intact.
-          "$py" - <<'PY'
-          import os,signal,time
-          old_run="47542003802"
-          old_dir=os.environ["TF_PROJECT"]+"/outputs/regression/runs/v4-b4-multi-full-"+old_run
-          for _ in range(60):
-              found=[]
-              for pid in os.listdir("/proc"):
-                  if not pid.isdigit():continue
-                  try:
-                      with open(f"/proc/{pid}/environ","rb") as f:env=dict(x.split(b"=",1) for x in f.read().split(b"\0") if b"=" in x)
-                      with open(f"/proc/{pid}/cmdline","rb") as f:cmd=f.read().split(b"\0")
-                      if (env.get(b"GITHUB_RUN_ID")==old_run.encode()
-                          and env.get(b"TF_B4_ARM")==b"full"
-                          and env.get(b"TF_RESULTS")==old_dir.encode()
-                          and b"tests.train_v4_b4_late50" in cmd
-                          and env.get(b"CUDA_VISIBLE_DEVICES")==os.environ["CUDA_VISIBLE_DEVICES"].encode()):
-                          found.append(int(pid))
-                  except (OSError,ValueError):continue
-              if found:
-                  assert len(found)==1,found
-                  print("B4_SUPERSEDE_OLD_FULL",old_run,found[0],flush=True)
-                  try:os.kill(found[0],signal.SIGTERM)
-                  except ProcessLookupError:pass
-                  break
-              # If L40S lock is free, old training has already stopped.
-              import fcntl
-              with open(os.environ["TF_PROJECT"]+"/datasets/.gpu-"+os.environ["CUDA_VISIBLE_DEVICES"]+".lock","a") as f:
-                  try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB);break
-                  except BlockingIOError:pass
-              time.sleep(2)
-          PY
           flock -w 300 9
           export TF_GPU_UUID="$gpu"
           "$py" - <<'PY'
