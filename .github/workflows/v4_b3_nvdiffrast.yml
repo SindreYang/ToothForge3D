@@ -1,4 +1,4 @@
-name: V4 B3 nvdiffrast matched renderer comparison
+name: V4 B3 nvdiffrast stable barycentric retry
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
