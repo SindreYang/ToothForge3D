@@ -9,6 +9,33 @@ from pytorch3d.structures import Meshes
 from tests import fit_v4_b3_guided as b3
 
 CTX=None
+def stable_visible_interpolation(rast,c,z,normals,f):
+    # Reconstruct barycentric derivatives only on visible fragments. Keep
+    # nvdiffrast's exact forward barycentrics; for near-degenerate projected
+    # triangles stop the ill-conditioned barycentric derivative, but retain
+    # direct gradients to depth and vertex normals. No geometry is discarded.
+    valid=rast[...,3]>0
+    batch=torch.where(valid)[0]
+    tri=f[rast[...,3][valid].long()-1].long()
+    xy=c[batch[:,None],tri,:2]
+    bary0=rast[valid][:,:2].detach()
+    bary0=torch.cat((bary0,1-bary0.sum(-1,keepdim=True)),dim=-1)
+    pixel=(xy.detach()*bary0[...,None]).sum(1)
+    a=xy[:,0]-xy[:,2];b=xy[:,1]-xy[:,2];q=pixel-xy[:,2]
+    det=a[:,0]*b[:,1]-a[:,1]*b[:,0]
+    stable=det.detach().abs()>1e-9
+    denom=torch.where(stable,det,torch.ones_like(det))
+    u=(q[:,0]*b[:,1]-q[:,1]*b[:,0])/denom
+    w=(a[:,0]*q[:,1]-a[:,1]*q[:,0])/denom
+    bary=torch.stack((u,w,1-u-w),dim=-1)
+    bary=torch.where(stable[:,None],bary,bary0)
+    bary=bary0+(bary-bary.detach())
+    depth=(z[batch[:,None],tri]*bary).sum(-1)
+    normal=F.normalize((normals[tri]*bary[...,None]).sum(1),dim=-1,eps=1e-6)
+    d=torch.zeros_like(rast[...,0]);d[valid]=depth
+    n=torch.zeros((*valid.shape,3),device=c.device,dtype=c.dtype);n[valid]=normal
+    return d,n
+
 def render(v,f,cam,soft):
     global CTX
     if CTX is None:CTX=dr.RasterizeCudaContext(device=v.device)
@@ -26,11 +53,13 @@ def render(v,f,cam,soft):
         rast,_=dr.rasterize(CTX,c,f,(b3.SIZE,b3.SIZE))
         valid=rast[...,3]>0
         alpha=dr.antialias(valid[...,None].float(),rast,c,f)[...,0]
-        dep=dr.interpolate(z[j:j+4,:,None].contiguous(),rast,f)[0][...,0]
-        n=dr.interpolate(normals[None].contiguous(),rast,f)[0]
-        n=F.normalize(n,dim=-1,eps=1e-6)
-        dep=torch.where(valid,dep,0.)
-        n=torch.where(valid[...,None],n,0.)
+        dep,n=stable_visible_interpolation(rast.detach(),c,z[j:j+4],normals,f)
+        if not soft:
+            ref_d=dr.interpolate(z[j:j+4,:,None].contiguous(),rast,f)[0][...,0]
+            ref_n=F.normalize(dr.interpolate(normals[None].contiguous(),rast,f)[0],dim=-1,eps=1e-6)
+            if valid.any():
+                torch.testing.assert_close(dep[valid],ref_d[valid],atol=2e-6,rtol=2e-6)
+                torch.testing.assert_close(n[valid],ref_n[valid],atol=2e-4,rtol=2e-4)
         outs.append(tuple(torch.flip(a,(1,)) for a in (alpha,dep,n,valid)))
     return tuple(torch.cat([o[k] for o in outs]) for k in range(4))
 
@@ -60,4 +89,4 @@ def gate():
 if __name__=="__main__":
     gate()
     b3.render=render
-    b3.main(expected_gpu="L40S",renderer_label="nvdiffrast rasterize + antialias mask; matched B3 hard depth/vertex normals and losses",validate_mask=True)
+    b3.main(expected_gpu="L40S",renderer_label="nvdiffrast rasterize + antialias mask; stable analytic barycentric gradients for depth/normals; matched B3 losses",validate_mask=True)
