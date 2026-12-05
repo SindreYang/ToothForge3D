@@ -1,5 +1,5 @@
 """B4-C full generator + TRELLIS.2 VAE joint training; target FDG only in reconstruction branch."""
-import os,json,random,time,hashlib
+import os,json,random,time,hashlib,gc
 from pathlib import Path
 import numpy as np
 import torch
@@ -12,7 +12,7 @@ from tests.train_v4_bc50 import get_dataset
 from src.trellis_shape_vae import ENCODER_NAME
 from torch.nn import functional as F
 
-VAE_MICROBATCH=2
+VAE_MICROBATCH=8
 VAE_WEIGHT=1.
 KL_WEIGHT=1e-6
 ALIGN_WEIGHT=.1
@@ -67,7 +67,7 @@ def guided_geometry_multi(decoder,pred,mean,std,ts,support,indices):
         return total,terms,meshes
 
 
-def vae_backward(encoder,decoder,ts,support,selected,gts,cam,mean,std,loss_scale):
+def vae_backward(encoder,decoder,ts,support,selected,gts,cam,mean,std,loss_scale,microbatch):
     """Auxiliary VAE reconstruction, never feed target mesh to generator.
     Eight samples per optimizer step; sequential VAE microbatches limit VRAM.
     Detached online posterior means supervise conditional generator features.
@@ -75,8 +75,8 @@ def vae_backward(encoder,decoder,ts,support,selected,gts,cam,mean,std,loss_scale
     from trellis2.modules.sparse import SparseTensor
     teacher=torch.zeros((len(ts),4096,32),device="cuda",dtype=torch.float32)
     sums={}
-    for begin in range(0,len(ts),VAE_MICROBATCH):
-        chunk=ts[begin:begin+VAE_MICROBATCH]
+    for begin in range(0,len(ts),microbatch):
+        chunk=ts[begin:begin+microbatch]
         sub=support[begin:begin+len(chunk)]
         coords=torch.as_tensor(np.concatenate([np.c_[np.full(len(t["coords"]),j,np.int32),t["coords"]] for j,t in enumerate(chunk)]),device="cuda",dtype=torch.int32)
         off=torch.as_tensor(np.concatenate([t["dual_offsets"] for t in chunk]),device="cuda",dtype=torch.float32)
@@ -129,6 +129,7 @@ def main():
     official=json.loads((Path(os.environ["TF_OFFICIAL_ROOT"])/"configs/scvae/shape_vae_next_dc_f16c32_fp16.json").read_text())["trainer"]["args"]
     for k,w in {"lambda_vertice":.01,"lambda_intersected":.1,"lambda_subdiv":.1,"lambda_mask":1,"lambda_depth":10,"lambda_normal":1}.items():assert official[k]==w
     checkpoint=out/"last.pt"
+    if os.environ.get("TF_B4_RESUME_REQUIRED")=="1":assert checkpoint.is_file(),"required checkpoint not found"
     report={"phase":"load_cache","mode":arm,"epochs":EPOCHS,"steps_per_epoch":steps_per_epoch,"batch":BATCH,
             "train_cases":200,"validation_cases":20,"train_conditions":len(train),"validation_conditions":len(val),
             "history":[],"errors":[],"complete":False,"manifest_sha256":digest,
@@ -175,10 +176,17 @@ def main():
     assert torch.equal(mean.cpu(),torch.tensor(stats["mean"],dtype=torch.float32))
     assert torch.equal(std.cpu(),torch.tensor(stats["std"],dtype=torch.float32))
     scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(opt,T_max=EPOCHS,eta_min=0.)
+    microbatch=VAE_MICROBATCH
     start_epoch=1;start_step=0;loss_scale=16.;stable_steps=0;overflow_count=0;best=None;running={};view_seen={k:False for k in ("view_mask","view_depth","view_normal")}
     if checkpoint.is_file():
         state=torch.load(checkpoint,map_location="cpu",weights_only=False)
-        assert state["contract"]==contract,"checkpoint experiment mismatch"
+        old=state["contract"]
+        if old!=contract:
+            assert old.get("commit")=="046fe754b4e148859a563306ab66f8726f03ac97" and old.get("vae_microbatch")==2,"unexpected checkpoint migration"
+            assert {k:v for k,v in old.items() if k not in ("commit","vae_microbatch")}=={k:v for k,v in contract.items() if k not in ("commit","vae_microbatch")},"checkpoint experiment mismatch"
+            print("B4_MICROBATCH_MIGRATION",old["vae_microbatch"],VAE_MICROBATCH,state["epoch"],state["next_step"],flush=True)
+        else:
+            microbatch=int(state.get("active_microbatch",VAE_MICROBATCH))
         model.load_state_dict(state["model"],strict=True);decoder.load_state_dict(state["decoder"],strict=True);encoder.load_state_dict(state["encoder"],strict=True)
         for master,value in zip(masters,state["masters"],strict=True):master.data.copy_(value)
         opt.load_state_dict(state["optimizer"]);scheduler.load_state_dict(state["scheduler"])
@@ -188,14 +196,14 @@ def main():
         report=state["report"];view_seen=report.get("view_gradient_seen",view_seen);del state
     report.update(phase="train",contract={k:v for k,v in contract.items() if k!="trainable_names"},
                   trainable_decoder_parameters=sum(p.numel() for p in decoder.parameters()),total_decoder_parameters=sum(p.numel() for p in decoder.parameters()),trainable_encoder_parameters=sum(p.numel() for p in encoder.parameters()),generator_parameters=sum(p.numel() for p in model.parameters()),
-                  resume_epoch=start_epoch,resume_step=start_step)
+                  resume_epoch=start_epoch,resume_step=start_step,active_microbatch=microbatch)
     save();print("B4_MULTI_SETUP",json.dumps({k:report[k] for k in ("contract","trainable_decoder_parameters","trainable_encoder_parameters","generator_parameters","resume_epoch","resume_step")}),flush=True)
     torch.set_float32_matmul_precision("high")
     cam=cameras()
     def persist(epoch,next_step,running):
         save_checkpoint(checkpoint,{"contract":contract,"model":model.state_dict(),"decoder":decoder.state_dict(),"encoder":encoder.state_dict(),
             "masters":[p.detach() for p in masters],"optimizer":opt.state_dict(),"scheduler":scheduler.state_dict(),
-            "epoch":epoch,"next_step":next_step,"running":running,"best":best,"report":report,
+            "epoch":epoch,"next_step":next_step,"active_microbatch":microbatch,"running":running,"best":best,"report":report,
             "loss_scale":loss_scale,"stable_steps":stable_steps,"overflow_count":overflow_count,
             "latent_mean":mean.cpu(),"latent_std":std.cpu(),
             "rng":{"python":random.getstate(),"numpy":np.random.get_state(),"torch":torch.get_rng_state(),"cuda":torch.cuda.get_rng_state()}})
@@ -242,8 +250,9 @@ def main():
         order=np.random.default_rng(SEED+epoch).permutation(train)
         begin=start_step if epoch==start_epoch else 0
         if begin==0:running={}
-        started=time.perf_counter();torch.cuda.reset_peak_memory_stats()
+        started=time.perf_counter();torch.cuda.reset_peak_memory_stats();step_times=[]
         for step in range(begin,steps_per_epoch):
+            step_started=time.perf_counter()
             ids=order[step*BATCH:(step+1)*BATCH]
             batch,support,target,ts=get_batch(rows,conditions,targets,ids)
             # Same fraction of samples rendered as B4-B (1/4); two disjoint
@@ -253,7 +262,22 @@ def main():
             gts=[reference(int(ids[j]),ts[j]) for j in selected]
             for attempt in range(8):
                 model.train();encoder.train();decoder.eval();opt.zero_grad(set_to_none=True);decoder.zero_grad(set_to_none=True);encoder.zero_grad(set_to_none=True)
-                teacher,aux=vae_backward(encoder,decoder,ts,support,selected,gts,cam,mean,std,loss_scale)
+                rng=torch.cuda.get_rng_state()
+                while True:
+                    oom=False
+                    try:
+                        teacher,aux=vae_backward(encoder,decoder,ts,support,selected,gts,cam,mean,std,loss_scale,microbatch)
+                    except torch.cuda.OutOfMemoryError:
+                        oom=True
+                    if not oom:break
+                    if microbatch<=2:raise RuntimeError("VAE OOM even at proven microbatch2")
+                    # No optimizer step has run. Discard all partial gradients.
+                    encoder.zero_grad(set_to_none=True);decoder.zero_grad(set_to_none=True);opt.zero_grad(set_to_none=True)
+                    gc.collect();torch.cuda.empty_cache();torch.cuda.set_rng_state(rng)
+                    microbatch//=2
+                    report["active_microbatch"]=microbatch
+                    print("B4_MICROBATCH_FALLBACK",epoch,step+1,microbatch,flush=True)
+                    torch.cuda.reset_peak_memory_stats()
                 with torch.autocast(device_type="cuda",dtype=torch.bfloat16):logits,pred=model(batch)
                 base,terms=support_loss(logits,support)
                 geo,parts,meshes=guided_geometry_multi(decoder,pred,mean,std,ts,support,selected)
@@ -314,13 +338,15 @@ def main():
                 assert loss_scale>=.015625
                 del loss,geo,parts,meshes,imgs,vt,terms,vterms
             else:raise RuntimeError("gradient overflow retries exhausted")
+            step_times.append(time.perf_counter()-step_started)
+            report["active_microbatch"]=microbatch
             values={"loss":float(loss.detach())+aux["vae_loss"],"generator_loss":float(loss.detach()),**{k:float(w.detach()) for k,w in terms.items()},**aux}
             for k,w in values.items():running[k]=running.get(k,0.)+w
-            if step==0 or (step+1)%25==0 or step+1==steps_per_epoch:
+            if step==begin or (step+1)%25==0 or step+1==steps_per_epoch:
                 report["latest"]={"epoch":epoch,"step":step+1,"steps_per_epoch":steps_per_epoch,**values,
                     "peak_mib":torch.cuda.max_memory_allocated()/2**20,"reserved_mib":torch.cuda.max_memory_reserved()/2**20,
                     "overflow_count":overflow_count,"loss_scale":loss_scale,"gradient_norm":float(norm),
-                    "elapsed_seconds":time.perf_counter()-started}
+                    "elapsed_seconds":time.perf_counter()-started,"active_microbatch":microbatch,"mean_step_seconds":float(np.mean(step_times[-25:])),"samples_per_second":BATCH/float(np.mean(step_times[-25:]))}
                 save();print("B4_MULTI_PROGRESS",json.dumps(report["latest"],allow_nan=False),flush=True)
             if (step+1)%100==0 or step==0:persist(epoch,step+1,running)
         scheduler.step()
