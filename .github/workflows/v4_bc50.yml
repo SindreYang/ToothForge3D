@@ -1,0 +1,92 @@
+name: V4 B C continuation 50 epochs
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_bc50.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v4-bc50
+  cancel-in-progress: false
+jobs:
+  train:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - gpu: NVIDIA L40S
+            mode: joint
+          - gpu: NVIDIA GeForce RTX 4090
+            mode: geometry
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 1440
+    env:
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      TF_GPU_NAME: ${{ matrix.gpu }}
+      TF_V4_MODE: ${{ matrix.mode }}
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      SPARSE_CONV_BACKEND: flex_gemm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Continue B and C from identical verified B-best checkpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2"
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
+          tag=4090
+          [[ "$TF_GPU_NAME" == "NVIDIA L40S" ]] && tag=l40s
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-bc50-$TF_V4_MODE-$GITHUB_RUN_ID"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          mkdir -p "$TF_RESULTS"
+          echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          echo "GPU_TAG=$tag" >> "$GITHUB_ENV"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' -v wanted="$TF_GPU_NAME" '$1==wanted {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          export TF_GPU_UUID="$gpu"
+          exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
+          flock -w 300 9
+          "$py" - <<'PY'
+          import os,subprocess,time
+          gpu=os.environ["TF_GPU_UUID"]
+          allowed="/usr/lib/sindredesklite/sindredesklite"
+          def query(fields,kind):
+              return subprocess.check_output(["nvidia-smi","-i",gpu,f"--query-{kind}={fields}","--format=csv,noheader,nounits"],text=True).strip()
+          stable=0
+          for _ in range(20):
+              free,total=map(int,query("memory.free,memory.total","gpu").split(","))
+              safe=free>=.80*total
+              context=0
+              for line in query("pid,used_memory,process_name","compute-apps").splitlines():
+                  if not line.strip():continue
+                  try:
+                      pid,mem,name=[x.strip() for x in line.split(",",2)]
+                      context+=int(mem)
+                      safe=safe and name==allowed and os.readlink(f"/proc/{int(pid)}/exe")==allowed
+                  except (ValueError,OSError):safe=False
+              safe=safe and context<=1024
+              stable=stable+1 if safe else 0
+              print("BC_GPU_GUARD",free,total,context,safe,flush=True)
+              if stable>=3:break
+              time.sleep(2 if safe else 15)
+          else:raise RuntimeError("GPU occupied by another workload")
+          PY
+          "$py" -m py_compile tests/train_v4_bc50.py
+          "$py" -u -m tests.train_v4_bc50
+      - name: Publish numeric report only
+        if: always() && env.TF_RESULTS != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: v4-bc50-${{ env.GPU_TAG }}
+          path: ${{ env.TF_RESULTS }}/report.json
+          if-no-files-found: warn
+          retention-days: 7
