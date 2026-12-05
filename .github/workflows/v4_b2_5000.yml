@@ -1,4 +1,4 @@
-name: V4 B2 L40S batch8 continuation to 5000 steps
+name: V4 B2 L40S batch8 retry with empty overlap handling
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
