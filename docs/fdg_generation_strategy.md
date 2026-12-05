@@ -223,3 +223,8 @@ A run 47484779297 job 145592548001 success；UTC 08:40:46 日志 V4_FULL50_COMPL
 ### B组碎片化隔离验收
 
 用户现场查看：gt_support_pred_latent.ply、predicted.ply 破碎；intersect_support_gt_latent.ply、oracle_vae.ply 有少量孔洞但形态可用。三病例隔离 run 47505015238 已 success，16/26/36牙各1例，六种原始输出无修复。真实参考和 native FDG、oracle VAE 各3/3单连通；oracle VAE surface P95 分别0.031400/0.023437/0.026593mm；真实latent加预测/真实support交集连通体1/1/2，最大面积比100%/100%/99.9978%，P95 0.089105/0.460713/0.040517mm；真实support加B预测latent产生381/431/508个面连通体，最大面积比18.67%/5.61%/7.39%；全预测产生423/507/612个连通体，最大面积比6.10%/6.83%/7.25%。说明B预测latent是已隔离出的主要碎片化来源：即使提供正确support仍破碎。交集测试排除了假阳性support，不能据此认为结构分支已无问题。官方VAE本身仍存在孔洞/边界缺陷，不能称为临床验收通过。下一步建议保留V4架构和冻结官方decoder，对比直接latent监督与geometry辅助的联合监督C组，并先以真实独立病例网格连续性门禁筛选；尚未实施C组，不应继续盲目扩大B纯几何监督训练。结果目录 /home/elos/project/ToothForge3D/outputs/regression/runs/v4-b-isolation-47505015238-1/。
+
+
+### B/C双卡追加50轮对照（2026-12-05）
+
+按用户要求，同时继续B组与新增C组。已完成双卡吞吐测试47503758028：4090 batch4关闭decoder checkpoint为29.24 samples/s、batch8关闭为31.72；L40S batch4关闭为28.63、batch8关闭为9.74、batch16关闭为13.50。较大batch OOM后可能保留异常路径显存，后续OOM不能单独作为可靠容量上限，L40S大batch测速亦需隔离复测。为公平及避免显存风险，两组共同采用batch4、关闭decoder activation checkpoint，保留BF16、PTv3 FP32、Fused AdamW。B(4090): Structure+Geometry；C(L40S): Structure+Latent（含原cosine项）+0.1 Geometry。共同以B原best.pt及相同归一化统计、数据、随机种子初始化，重置优化器与调度器，lr 1e-4 cosine至1e-5，追加50轮，非原optimizer无缝续训。原200训练病例、20验证病例及已验证缓存保持不变；无新增真实病例。每轮365验证条件增加空预测统计，第1轮及每5轮做20例独立自由解码，记录连通体、最大面积占比、有效面数、误差及拓扑，保存原始PLY。best优先20例完整成功、主连通体面积>=95%的病例数、平均主连通体面积比，再比较表面P95；不将研究门禁等同临床可用。两组独立UUID锁、原始权重只读、输出隔离、断点可恢复，未改变V4架构及官方冻结VAE。训练入口cfe0679，启动工作流提交538e9e7，触发后待核实实际训练步数。
