@@ -1,0 +1,57 @@
+name: V4 diagnose L40S scheduling
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_a_diagnose.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      TF_PROJECT: /home/elos/project/ToothForge3D
+    steps:
+      - name: Inspect GPU context owners and training lock without changing processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RUNNER=$RUNNER_NAME HOST=$(hostname)"
+          test -d "$TF_PROJECT/datasets"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA L40S" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export GPU_UUID="$gpu"
+          nvidia-smi --query-gpu=name,uuid,memory.used,memory.free,utilization.gpu --format=csv
+          nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory,process_name --format=csv
+          python3 - <<'PY'
+          import json,os,subprocess
+          from pathlib import Path
+          gpu=os.environ["GPU_UUID"]
+          root=Path(os.environ["TF_PROJECT"])
+          for row in subprocess.check_output(["nvidia-smi","-i",gpu,"--query-compute-apps=pid,used_memory,process_name","--format=csv,noheader,nounits"],text=True).splitlines():
+              if not row.strip():continue
+              pid,mem,name=[x.strip() for x in row.split(",",2)]
+              p=Path("/proc")/pid
+              result={"pid":pid,"memory_mib":mem,"name":name}
+              try:
+                  result["cwd"]=os.readlink(p/"cwd")
+                  args=(p/"cmdline").read_bytes().split(b"\x00")
+                  result["entrypoints"]=[a.decode(errors="replace") for a in args if a.endswith(b".py") or a.startswith(b"tests.") or a.startswith(b"src.")]
+                  result["status"]=subprocess.check_output(["ps","-p",pid,"-o","pid,ppid,user,etime,stat,pcpu,comm"],text=True).strip()
+              except (OSError,subprocess.SubprocessError) as e:result["inspection_error"]=str(e)
+              print("L40S_CONTEXT",json.dumps(result),flush=True)
+          lock=root/"datasets"/f".gpu-{gpu}.lock"
+          if lock.exists():
+              print("GPU_LOCK_INODE",lock.stat().st_ino,flush=True)
+              for line in Path("/proc/locks").read_text().splitlines():
+                  if line.split()[5].endswith(":"+str(lock.stat().st_ino)):print("GPU_LOCK_OWNER",line,flush=True)
+          for mode in ("latent","geometry"):
+              p=root/"outputs/regression/runs"/f"v4-full50-{mode}-47378099734"
+              report=p/"report.json"
+              print("V4_FILES",mode,"checkpoint", (p/"last.pt").is_file(),"best",(p/"best.pt").is_file(),"report",report.is_file())
+              if report.is_file():
+                  r=json.loads(report.read_text())
+                  print("V4_STATE",mode,json.dumps({"complete":r.get("complete"),"epochs":len(r.get("history",[])),"latest":r.get("latest",{}).get("epoch"),"errors":r.get("errors",[])}))
+          PY
