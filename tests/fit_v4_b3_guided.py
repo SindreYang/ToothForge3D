@@ -306,7 +306,12 @@ def main(*, expected_gpu="RTX 4090", renderer_label="soft silhouette, hard neare
             if step==1:
                 grads={}
                 for name,term in vt.items():
+                    if validate_mask:
+                        vg=torch.autograd.grad(term,vv,retain_graph=True)[0]
+                        print("B3_VERTEX_GRAD",name,"finite",int(torch.isfinite(vg).sum()),"total",vg.numel(),"norm",float(torch.nan_to_num(vg.float()).norm()),flush=True)
+                        del vg
                     g=torch.autograd.grad(term,pred,retain_graph=True)[0]
+                    print("B3_LATENT_GRAD",name,"finite",int(torch.isfinite(g).sum()),"total",g.numel(),"norm",float(torch.nan_to_num(g.float()).norm()),flush=True)
                     assert torch.isfinite(g).all() and g.abs().sum()>0,f"no finite gradient: {name}"
                     grads[name]=float(g.float().norm());del g
                 report["view_gradient_norms"]=grads
