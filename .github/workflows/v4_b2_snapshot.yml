@@ -24,7 +24,7 @@ jobs:
           import json,os
           from pathlib import Path
           root=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"
-          for prefix in ("v4-b4-joint-late-47538662748","v4-b4-joint-full-47538662748"):
+          for prefix in ("v4-b4-multi-late-47542003802","v4-b4-full-vae50-47542104357"):
               dirs=sorted(set(root.glob(prefix+"-*")) | ({root/prefix} if (root/prefix).is_dir() else set()))
               if not dirs:
                   print("B2_SNAPSHOT",prefix,"output directory pending",flush=True);continue
@@ -37,5 +37,5 @@ jobs:
                       except (OSError,ValueError) as e:
                           print("B2_SNAPSHOT_READ_ERROR",p.parent.name,str(e),flush=True);continue
                       history=r.get("history",[])
-                      print("B2_SNAPSHOT",json.dumps({"run":d.name,"arm":p.parent.name,"modified_utc":p.stat().st_mtime,**{k:r.get(k) for k in ("phase","complete","errors","latest","view_gradient_norms","renderer_equivalence","samples_per_second","views_per_second","peak_allocated_mib","peak_reserved_mib","mean_step_seconds","resume_step","distinct_conditions","batch","first_render","weights","trainable_decoder_parameters","total_decoder_parameters","decoder_head_gradient_norms","decoder_head_updates","resume_step")},"last_inspection":history[-1] if history else None,"checkpoint_exists":(p.parent/"last.pt").is_file()}),flush=True)
+                      print("B2_SNAPSHOT",json.dumps({"run":d.name,"arm":p.parent.name,"modified_utc":p.stat().st_mtime,**{k:r.get(k) for k in ("phase","complete","errors","latest","view_gradient_norms","renderer_equivalence","samples_per_second","views_per_second","peak_allocated_mib","peak_reserved_mib","mean_step_seconds","resume_step","distinct_conditions","batch","first_render","weights","trainable_decoder_parameters","total_decoder_parameters","trainable_encoder_parameters","generator_parameters","view_gradient_seen","decoder_head_gradient_norms","decoder_head_updates","resume_step")},"last_inspection":history[-1] if history else None,"checkpoint_exists":(p.parent/"last.pt").is_file()}),flush=True)
           PY
