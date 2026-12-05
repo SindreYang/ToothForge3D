@@ -1,4 +1,4 @@
-name: V4 D watertight pilot
+name: V4 D watertight pilot retry non-destructive cap
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
