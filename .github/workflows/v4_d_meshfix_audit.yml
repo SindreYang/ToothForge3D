@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compare original three crowns using installed MeshFix
+      - name: Compare original three crowns using isolated MeshFix wheel
         shell: bash
         run: |
           set -euo pipefail
@@ -29,7 +29,21 @@ jobs:
           export PYTHONPATH="$GITHUB_WORKSPACE:$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2:${PYTHONPATH:-}"
           mkdir -p "$TF_RESULTS"
           echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          # Install only the pinned native wheel into the job's temporary directory.
+          # Never modify the shared ai environment while C is training.
+          deps="$(mktemp -d "$RUNNER_TEMP/d-meshfix.XXXXXX")"
+          trap 'rm -rf "$deps"' EXIT
+          "$py" -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --target "$deps" sindre_bind==2.0.0
+          export PYTHONPATH="$deps:$PYTHONPATH"
+          "$py" -c 'from importlib.metadata import version; from sindre_bind.geometry.meshfix import mesh_fix; print("D_MESHFIX_IMPORT_OK",version("sindre_bind"))'
           "$py" -u -m tests.audit_v4_d_meshfix
+          "$py" - <<'PY'
+          import json,os
+          from pathlib import Path
+          r=json.loads((Path(os.environ["TF_RESULTS"])/"report.json").read_text())
+          if not any(x.get("gate") for x in r["cases"]):
+              raise SystemExit("No MeshFix candidate passed the geometric gate")
+          PY
       - uses: actions/upload-artifact@v4
         if: always() && env.TF_RESULTS != ''
         with:
