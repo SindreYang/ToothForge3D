@@ -1,0 +1,33 @@
+name: V4 A immediate progress snapshot
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_a_snapshot.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 3
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      TF_PROJECT: /home/elos/project/ToothForge3D
+    steps:
+      - name: Read current A progress without touching training
+        shell: bash
+        run: |
+          set -euo pipefail
+          nvidia-smi --query-gpu=name,memory.used,memory.free,utilization.gpu --format=csv
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          p=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs/v4-full50-latent-47484779297/report.json"
+          if not p.exists():
+              print("A_SNAPSHOT report pending",flush=True)
+          else:
+              r=json.loads(p.read_text())
+              print("A_SNAPSHOT",json.dumps({k:r.get(k) for k in ("phase","complete","errors","latest","start_epoch","epochs","amp")}),flush=True)
+              for e in r.get("history",[]):
+                  print("A_EPOCH",json.dumps({k:e[k] for k in ("epoch","train","val","seconds","peak_allocated_mib") if k in e}),flush=True)
+          PY
