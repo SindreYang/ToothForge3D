@@ -184,3 +184,8 @@ RTX4090 run 47372451395 第二次初始化失败，错误为 FlexiDualGridVaeEnc
 ### 2026-12-05 12:09 CST 恢复原50轮实验
 
 用户继续推进。确认 run 47378099734 两训练任务均为 cancelled，cache 成功；监控报告确认 B 已完成38轮并进入39轮第1步、A 无报告。通过 GitHub rerun failed jobs 恢复同一 run、同一固定提交、原输出路径及原缓存，不重复触发训练源码修改。新 A job 145539055538、B job 145539055817 均已进入 queued，cache 仍为 success。B 应按既有 last.pt 恢复模型/优化器/调度器/RNG；尚未核实实际断点文件及 start_epoch，不将恢复成功当作既成事实。监控 run 47378181073 重新执行请求已成功。保持原50轮对照定义、不抢占其他任务、不重复缓存。
+
+
+### 2026-12-05 B组50轮正式完成
+
+原 run 47378099734 的重试 job 145539055817 已 success，真实日志第39轮第1步恢复、最终 V4_FULL50_COMPLETE geometry 50。第50轮训练 Loss=0.740253，support BCE=0.000008425、Dice loss=0.000021936、offset=0.101435、intersection=0.055940、subdivision=0.582858；365条验证条件平均 Structure IoU=0.721187、Recall=0.852054、Precision=0.823741、标准化 Latent MAE=0.846180、raw MAE=4.415391；峰值 allocated=7265.01MiB、每轮133.50s。第20轮至50轮验证IoU基本平台，训练结构损失近零，存在过拟合迹象。CI success 仅确认训练流程完成，不等于几何/拓扑通过，最终20病例几何报告仍待监控采集。A job 145539055538 仍运行中，实时日志404，未确认优化步数。保留现有实验，不新增训练或改变监督。
