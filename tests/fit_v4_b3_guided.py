@@ -214,14 +214,14 @@ def free_topology(model,decoder,logits,pred,mean,std,fdg):
     result["pred_four_neighbor_rate"]=len(pq)/max(1,len(pp))
     return result
 
-def main():
+def main(*, expected_gpu="RTX 4090", renderer_label="soft silhouette, hard nearest visible depth/normal; overlap and gradient gates", validate_mask=False):
     root,digest,rows,unique=get_paths()
     project=Path(os.environ["TF_PROJECT"]);out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
-    assert torch.cuda.device_count()==1 and "RTX 4090" in torch.cuda.get_device_name(0)
+    assert torch.cuda.device_count()==1 and expected_gpu in torch.cuda.get_device_name(0)
     steps=int(os.environ.get("TF_B3_STEPS","2000"));mode="guided"
     official=json.loads((Path(os.environ["TF_OFFICIAL_ROOT"])/"configs/scvae/shape_vae_next_dc_f16c32_fp16.json").read_text())["trainer"]["args"]
     for key,value in {"lambda_vertice":.01,"lambda_intersected":.1,"lambda_subdiv":.1,"lambda_mask":1,"lambda_depth":10,"lambda_normal":1}.items():assert official[key]==value,(key,official[key],value)
-    report={"phase":"init","mode":mode,"steps":steps,"views":VIEWS,"size":SIZE,"history":[],"complete":False,"errors":[],"weights":{**WEIGHTS,"subdivision_each":SUB_WEIGHT,"support_bce":1.,"support_dice":.5},"loss_contract":"B2 formulas; official shared weights; no new KL/SSIM/LPIPS","renderer":"soft silhouette, hard nearest visible depth/normal; overlap and gradient gates"}
+    report={"phase":"init","mode":mode,"steps":steps,"views":VIEWS,"size":SIZE,"history":[],"complete":False,"errors":[],"weights":{**WEIGHTS,"subdivision_each":SUB_WEIGHT,"support_bce":1.,"support_dice":.5},"loss_contract":"B2 formulas; official shared weights; no new KL/SSIM/LPIPS","renderer":renderer_label,"gpu":torch.cuda.get_device_name(0),"batch":4}
     def save():save_json(out/"report.json",report)
     save()
     row=next(r for r in rows if r["split"]=="train" and r["slot"]==0)
@@ -298,6 +298,8 @@ def main():
             imgs=render(vv,ff,cam,True)
             if step==1:
                 info={"vertices":len(vv),"faces":len(ff),"gt_pixels":int(gt[3].sum()),"pred_pixels":int(imgs[3].sum()),"overlap_pixels":int((imgs[3]&gt[3]).sum()),"pred_soft_mask_sum":float(imgs[0].detach().sum())}
+                info["inside_alpha_mean"]=float(imgs[0].detach()[imgs[3]].mean()) if imgs[3].any() else 0.
+                if validate_mask:assert info["inside_alpha_mean"]>.90,info
                 report["first_render"]=info;save();print("B3_RENDER_GATE",json.dumps(info),flush=True)
                 assert info["gt_pixels"]>0 and info["overlap_pixels"]>0,"guided hard surface must overlap target"
             view,vt=loss_views(imgs,gt);loss=loss+sum(WEIGHTS[k]*w for k,w in vt.items());terms.update(vt)
