@@ -1,4 +1,4 @@
-name: V4 B2 continuation to cumulative 5000 steps
+name: V4 B2 L40S batch8 continuation to 5000 steps
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
@@ -14,6 +14,9 @@ jobs:
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
     env:
+      TF_GPU_NAME: NVIDIA L40S
+      TF_VIEW_CHUNK: "16"
+      TF_RENDER_ORIGINAL: "0"
       TF_PROJECT: /home/elos/project/ToothForge3D
       OMP_NUM_THREADS: "4"
       OPENBLAS_NUM_THREADS: "1"
@@ -23,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Resume B2 model and optimizer after the 2000-step comparison
+      - name: Resume B2 model and optimizer on L40S with batch8
         shell: bash
         run: |
           set -euo pipefail
@@ -36,18 +39,37 @@ jobs:
           export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
           mkdir -p "$TF_RESULTS"
           echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
-          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA GeForce RTX 4090" {print $2}')"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' -v wanted="$TF_GPU_NAME" '$1==wanted {print $2}')"
           test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
           export CUDA_VISIBLE_DEVICES="$gpu"
           exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
           flock -w 300 9
-          for i in $(seq 1 20); do
-            active="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
-            [[ -z "$active" ]] && break
-            echo "GPU_BUSY: preserve existing workload"
-            sleep 15
-          done
-          test -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader,nounits)"
+          export TF_GPU_UUID="$gpu"
+          "$py" - <<'PY'
+          import os,subprocess,time
+          gpu=os.environ["TF_GPU_UUID"]
+          allowed="/usr/lib/sindredesklite/sindredesklite"
+          def query(fields,kind):
+              return subprocess.check_output(["nvidia-smi","-i",gpu,f"--query-{kind}={fields}","--format=csv,noheader,nounits"],text=True).strip()
+          stable=0
+          for _ in range(20):
+              free,total=map(int,query("memory.free,memory.total","gpu").split(","))
+              safe=free>=.80*total
+              context=0
+              for line in query("pid,used_memory,process_name","compute-apps").splitlines():
+                  if not line.strip():continue
+                  try:
+                      pid,mem,name=[x.strip() for x in line.split(",",2)]
+                      context+=int(mem)
+                      safe=safe and name==allowed and os.readlink(f"/proc/{int(pid)}/exe")==allowed
+                  except (ValueError,OSError):safe=False
+              safe=safe and context<=1024
+              stable=stable+1 if safe else 0
+              print("BC_GPU_GUARD",free,total,context,safe,flush=True)
+              if stable>=3:break
+              time.sleep(2 if safe else 15)
+          else:raise RuntimeError("GPU occupied by another workload")
+          PY
           # Prefer the existing installation; if missing, compile a pinned
           # renderer in a private directory, not in the shared ai environment.
           if ! "$py" -c 'import torch; from pytorch3d import _C; from pytorch3d.renderer import MeshRasterizer'; then
