@@ -24,7 +24,7 @@ jobs:
           import json,os
           from pathlib import Path
           root=Path(os.environ["TF_PROJECT"])/"outputs/regression/runs"
-          for prefix in ("v4-b2-5000-47530876513","v4-b3-guided-47534164259"):
+          for prefix in ("v4-b3-guided-47534164259","v4-b3-nvdiffrast-47535736335"):
               dirs=sorted(set(root.glob(prefix+"-*")) | ({root/prefix} if (root/prefix).is_dir() else set()))
               if not dirs:
                   print("B2_SNAPSHOT",prefix,"output directory pending",flush=True);continue
