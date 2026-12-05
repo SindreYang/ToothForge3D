@@ -1,4 +1,4 @@
-name: B2 full-step 16-view throughput benchmark
+name: B2 full-step throughput camera compatibility
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
@@ -70,7 +70,7 @@ jobs:
           PY
           # Prefer the existing installation; if missing, compile a pinned
           # renderer in a private directory, not in the shared ai environment.
-          if ! "$py" -c 'from pytorch3d import _C; from pytorch3d.renderer import MeshRasterizer'; then
+          if ! "$py" -c 'import torch; from pytorch3d import _C; from pytorch3d.renderer import MeshRasterizer'; then
             deps="$(mktemp -d "$RUNNER_TEMP/b2-render.XXXXXX")"
             trap 'rm -rf "$deps"' EXIT
             export PYTHONPATH="$deps:$PYTHONPATH"
