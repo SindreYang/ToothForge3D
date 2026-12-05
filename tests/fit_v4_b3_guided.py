@@ -32,29 +32,32 @@ def cameras():
     return FoVOrthographicCameras(device="cuda",R=R,T=T,min_x=-.65,max_x=.65,min_y=-.65,max_y=.65,znear=.1,zfar=5.)
 
 def render(v,f,cam,soft):
-    # Four views per chunk keeps rasterizer memory bounded. Normal colors
-    # are interpolated signed vectors in the common object frame, no lighting.
+    # Soft silhouette and hard nearest visible surface are separate:
+    # on dense meshes the nearest blurred fragment can be outside the face.
     meshes=Meshes(verts=[v.float()],faces=[f.long()])
-    normals=meshes.verts_normals_packed()
-    attrs=normals[meshes.faces_packed()]
+    attrs=meshes.verts_normals_packed()[meshes.faces_packed()]
     outputs=[]
     for j in range(0,VIEWS,4):
         n=min(4,VIEWS-j)
-        raster=MeshRasterizer(cameras=cam[list(range(j,j+n))],raster_settings=RasterizationSettings(
-            image_size=SIZE,blur_radius=math.log(1/SIGMA-1)*SIGMA if soft else 0.,
-            faces_per_pixel=8 if soft else 1,bin_size=None,max_faces_per_bin=200000,
-            perspective_correct=False,cull_backfaces=False))
-        batch=meshes.extend(n);frag=raster(batch)
-        fa=batch.verts_normals_packed()[batch.faces_packed()]
-        # Exclude blurred pixels whose barycentric coordinates are outside
-        # the triangle from depth/normal supervision; they still affect alpha.
-        valid=(frag.pix_to_face[...,0]>=0)&(frag.bary_coords[...,0,:].min(-1).values>=-1e-6)&(frag.dists[...,0]<=0)
-        norm=F.normalize(interpolate_face_attributes(frag.pix_to_face,frag.bary_coords,fa)[...,0,:],dim=-1,eps=1e-6)
-        dep=torch.where(valid,frag.zbuf[...,0],0.)
+        camera=cam[list(range(j,j+n))]
+        batch=meshes.extend(n)
+        hard=MeshRasterizer(cameras=camera,raster_settings=RasterizationSettings(
+            image_size=SIZE,blur_radius=0.,faces_per_pixel=1,
+            bin_size=None,max_faces_per_bin=200000,perspective_correct=False,
+            cull_backfaces=False))(batch)
+        valid=hard.pix_to_face[...,0]>=0
+        norm=F.normalize(interpolate_face_attributes(hard.pix_to_face,hard.bary_coords,
+                            attrs.repeat(n,1,1))[...,0,:],dim=-1,eps=1e-6)
+        dep=torch.where(valid,hard.zbuf[...,0],0.)
         norm=torch.where(valid[...,None],norm,0.)
         if soft:
+            frag=MeshRasterizer(cameras=camera,raster_settings=RasterizationSettings(
+                image_size=SIZE,blur_radius=math.log(1/SIGMA-1)*SIGMA,faces_per_pixel=8,
+                bin_size=None,max_faces_per_bin=200000,perspective_correct=False,
+                cull_backfaces=False))(batch)
             alpha=sigmoid_alpha_blend(torch.zeros_like(frag.bary_coords),frag,BlendParams(sigma=SIGMA))[...,3]
-        else:alpha=valid.float()
+        else:
+            alpha=valid.float()
         outputs.append((alpha,dep,norm,valid))
     return tuple(torch.cat([x[k] for x in outputs]) for k in range(4))
 
@@ -218,7 +221,7 @@ def main():
     steps=int(os.environ.get("TF_B3_STEPS","2000"));mode="guided"
     official=json.loads((Path(os.environ["TF_OFFICIAL_ROOT"])/"configs/scvae/shape_vae_next_dc_f16c32_fp16.json").read_text())["trainer"]["args"]
     for key,value in {"lambda_vertice":.01,"lambda_intersected":.1,"lambda_subdiv":.1,"lambda_mask":1,"lambda_depth":10,"lambda_normal":1}.items():assert official[key]==value,(key,official[key],value)
-    report={"phase":"init","mode":mode,"steps":steps,"views":VIEWS,"size":SIZE,"history":[],"complete":False,"errors":[],"weights":{**WEIGHTS,"subdivision_each":SUB_WEIGHT,"support_bce":1.,"support_dice":.5},"loss_contract":"B2 formulas; official shared weights; no new KL/SSIM/LPIPS"}
+    report={"phase":"init","mode":mode,"steps":steps,"views":VIEWS,"size":SIZE,"history":[],"complete":False,"errors":[],"weights":{**WEIGHTS,"subdivision_each":SUB_WEIGHT,"support_bce":1.,"support_dice":.5},"loss_contract":"B2 formulas; official shared weights; no new KL/SSIM/LPIPS","renderer":"soft silhouette, hard nearest visible depth/normal; overlap and gradient gates"}
     def save():save_json(out/"report.json",report)
     save()
     row=next(r for r in rows if r["split"]=="train" and r["slot"]==0)
@@ -293,6 +296,10 @@ def main():
         loss=base+geo;terms.update(parts)
         if mode=="guided":
             imgs=render(vv,ff,cam,True)
+            if step==1:
+                info={"vertices":len(vv),"faces":len(ff),"gt_pixels":int(gt[3].sum()),"pred_pixels":int(imgs[3].sum()),"overlap_pixels":int((imgs[3]&gt[3]).sum()),"pred_soft_mask_sum":float(imgs[0].detach().sum())}
+                report["first_render"]=info;save();print("B3_RENDER_GATE",json.dumps(info),flush=True)
+                assert info["gt_pixels"]>0 and info["overlap_pixels"]>0,"guided hard surface must overlap target"
             view,vt=loss_views(imgs,gt);loss=loss+sum(WEIGHTS[k]*w for k,w in vt.items());terms.update(vt)
             if step==1:
                 grads={}
