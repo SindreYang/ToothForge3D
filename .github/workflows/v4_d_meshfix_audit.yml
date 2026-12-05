@@ -1,0 +1,38 @@
+name: D MeshFix CPU comparison
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v4_d_meshfix_audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 18
+    env:
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare original three crowns using installed MeshFix
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/v4-d-meshfix-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2:${PYTHONPATH:-}"
+          mkdir -p "$TF_RESULTS"
+          echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          "$py" -u -m tests.audit_v4_d_meshfix
+      - uses: actions/upload-artifact@v4
+        if: always() && env.TF_RESULTS != ''
+        with:
+          name: d-meshfix-numeric
+          path: ${{ env.TF_RESULTS }}/report.json
+          if-no-files-found: warn
