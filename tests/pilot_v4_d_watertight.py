@@ -28,7 +28,7 @@ def closed_quality(v,f):
     m["watertight"]=bool(m["components"]==1 and (cnt==2).all() and not m["orientation_conflicts"] and not deg)
     return m
 
-def cap(v,f):
+def cap_meshlib(v,f):
     # Only add boundary patches; never resample or replace the original outer crown.
     import meshlib.mrmeshpy as mr
     import meshlib.mrmeshnumpy as mn
@@ -58,7 +58,61 @@ def cap(v,f):
     q["self_colliding_faces"]=int(collision.count())
     assert q["self_colliding_faces"]==0,"closed target self intersects"
     q.update(original_faces=len(f),added_faces=len(cf)-len(f),closed_loops=len(holes))
+    q["method"]="meshlib"
     return cv,cf,q
+
+def cap(v,f):
+    """Retry degenerate cap patches with oriented boundary fans; keep all source faces."""
+    try:
+        return cap_meshlib(v,f)
+    except AssertionError as first:
+        reason=str(first)
+        if not (reason.startswith("cap is not closed:") or reason=="closed target self intersects"):
+            raise
+    import meshlib.mrmeshpy as mr
+    import meshlib.mrmeshnumpy as mn
+    v=np.asarray(v,np.float32);f=np.asarray(f,np.int32)
+    e=np.concatenate([f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]])
+    _,ids,cnt=np.unique(np.sort(e,axis=1),axis=0,return_inverse=True,return_counts=True)
+    b=e[cnt[ids]==1]
+    successors={int(a):int(z) for a,z in b}
+    assert len(successors)==len(b) and set(successors)==set(successors.values()),"invalid boundary fan"
+    loops=[]
+    while successors:
+        start=min(successors);loop=[start];p=successors.pop(start)
+        while p!=start:
+            loop.append(p);p=successors.pop(p)
+        assert len(loop)>=3
+        loops.append(np.asarray(loop,np.int32))
+    assert loops
+    # A nonplanar cap can avoid collinear boundary ears without moving any original vertex.
+    # Try deterministic offsets relative to the loop plane; reject intersecting fans.
+    errors=[]
+    for offset in (0.,-.025,.025,-.05,.05,-.10,.10,-.20,.20):
+        vv=[v];ff=[f]
+        for j,loop in enumerate(loops):
+            points=v[loop].astype(np.float64);center=points.mean(0)
+            _,_,basis=np.linalg.svd(points-center,full_matrices=False)
+            normal=basis[-1]
+            if normal[2]<0:normal=-normal
+            center=center+offset*max(np.ptp(points,axis=0).max(),1e-3)*normal
+            vv.append(center[None].astype(np.float32))
+            ff.append(np.stack([np.roll(loop,-1),loop,np.full(len(loop),len(v)+j,np.int32)],axis=1))
+        cv=np.concatenate(vv);cf=np.concatenate(ff)
+        q=closed_quality(cv,cf)
+        if not q["watertight"]:
+            errors.append({"offset":offset,"quality":q});continue
+        native=mn.meshFromFacesVerts(cf,cv)
+        if len(mn.getNumpyFaces(native.topology))!=len(cf):
+            errors.append({"offset":offset,"error":"meshlib face count changed"});continue
+        collisions=int(mr.findSelfCollidingTrianglesBS(native).count())
+        if collisions:
+            errors.append({"offset":offset,"self_colliding_faces":collisions});continue
+        q.update(original_faces=len(f),added_faces=len(cf)-len(f),closed_loops=len(loops),
+                 self_colliding_faces=0,method="boundary_fan",cap_offset=offset,meshlib_failure=reason)
+        assert np.array_equal(cv[:len(v)],v) and np.array_equal(cf[:len(f)],f)
+        return cv,cf,q
+    raise RuntimeError(f"all non-destructive cap candidates failed: {reason}; {errors}")
 
 class ClosedFDG(CrownFDG):
     # Isolate D from the production open-crown path: do not cut away the cap.
