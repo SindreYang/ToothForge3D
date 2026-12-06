@@ -1,0 +1,38 @@
+name: V5 C D read-only progress snapshot
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v5_cd_snapshot.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v5-cd-snapshot
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    steps:
+      - name: Read local numeric reports without CUDA or checkpoint loading
+        shell: bash
+        run: |
+          set -eu
+          nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv
+          python3 - <<'PY'
+          import json, datetime
+          from pathlib import Path
+          root=Path("/home/elos/project/ToothForge3D/outputs/regression/runs")
+          for name,folder in (("B5-C",root/"v5-cd-47611319374/c"),("B5-D",root/"v5-cd-47611319374/d"),("B4-C",root/"v4-b4-full-vae50-47542104357")):
+              p=folder/"report.json"
+              if not p.is_file():
+                  print("V5_SNAPSHOT",json.dumps(dict(name=name,status="report_pending")),flush=True)
+                  continue
+              try:
+                  r=json.loads(p.read_text())
+                  h=r.get("history",[])
+                  v=next((x for x in reversed(h) if x.get("geometry")),None)
+                  print("V5_SNAPSHOT",json.dumps(dict(name=name,modified=datetime.datetime.fromtimestamp(p.stat().st_mtime,datetime.timezone.utc).isoformat(),phase=r.get("phase"),complete=r.get("complete"),latest=r.get("latest"),last_epoch=h[-1] if h else None,last_validation=v,trainable_parameters=r.get("trainable_parameters"),checkpoint=(folder/"last.pt").is_file(),errors=r.get("errors")),allow_nan=False),flush=True)
+              except (OSError,ValueError) as e:
+                  print("V5_SNAPSHOT",json.dumps(dict(name=name,status="read_error",error=type(e).__name__)),flush=True)
+          PY
