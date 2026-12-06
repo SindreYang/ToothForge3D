@@ -101,7 +101,24 @@ def main():
     # Effective batch 8, microbatch 1: memory-only preflight adjustment.
     # Do NOT change upstream objective weights, camera or 1024 render resolution.
     args.update(max_steps=50 * 455, batch_size_per_gpu=8, batch_split=8, prefetch_data=False)
+    # Fused AdamW avoids the full-size foreach sqrt allocation.
+    args["optimizer"]["args"].update(fused=True, foreach=False)
     trainer = ShapeVaeTrainer(models, train, output_dir=str(output), load_dir=None, step=None, **args)
+    # Offload FP32 Adam moments between updates; preserve native AdamW math.
+    def restore_moments(optimizer, _args, _kwargs):
+        for param, state in optimizer.state.items():
+            for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                value = state.get(key)
+                if value is not None and value.device != param.device:
+                    state[key] = value.to(param.device)
+    def offload_moments(optimizer, _args, _kwargs):
+        for state in optimizer.state.values():
+            for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                value = state.get(key)
+                if value is not None and value.is_cuda:
+                    state[key] = value.cpu()
+    trainer.optimizer.register_step_pre_hook(restore_moments)
+    trainer.optimizer.register_step_post_hook(offload_moments)
     heads = {f"{name}.{key}": p for name, model in models.items()
              for key, p in model.named_parameters()
              if (name == "encoder" and key == "to_latent.weight")
@@ -111,6 +128,7 @@ def main():
               "train_conditions": len(train), "validation_cases": len(held),
               "trainable": {name: sum(p.numel() for p in model.parameters()) for name, model in models.items()},
               "batch": 8, "batch_split": 8, "render_resolution": 1024,
+              "optimizer_memory": "fused AdamW; CPU moment offload between updates",
               "loss_weights": {k: v for k, v in args.items() if k.startswith("lambda_")}}
     def save():
         tmp = output / "report.json.tmp"
@@ -147,7 +165,7 @@ def main():
                           elapsed_seconds=time.monotonic()-started)
             save()
             print("NATIVE_PROGRESS", json.dumps(report), flush=True)
-        if step % 455 == 0:
+        if step == 1 or step % 455 == 0:
             trainer.save(non_blocking=False)
             print("NATIVE_CHECKPOINT", step, flush=True)
         if step % (5*455) == 0 or step == args["max_steps"]:
