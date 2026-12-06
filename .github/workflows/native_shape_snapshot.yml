@@ -1,0 +1,45 @@
+name: Native shape read-only progress snapshot
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/native_shape_snapshot.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-shape-snapshot
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    steps:
+      - name: Read numeric progress without CUDA or model load
+        shell: bash
+        env:
+          TF_TARGET_RUN: "47647054623"
+        run: |
+          set -eu
+          printf 'SNAPSHOT_HOST %s RUNNER %s\n' "$(hostname)" "$RUNNER_NAME"
+          nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv || true
+          nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory --format=csv || true
+          python3 - <<'PY'
+          import datetime, json, os
+          from pathlib import Path
+          root = Path("/home/elos/project/ToothForge3D/outputs/regression/runs")
+          folder = root / ("native-shape-scratch-" + os.environ["TF_TARGET_RUN"])
+          p = folder / "report.json"
+          result = {"target_run": os.environ["TF_TARGET_RUN"], "directory_exists": folder.is_dir(), "root_exists": root.is_dir()}
+          if p.is_file():
+              result["modified_utc"] = datetime.datetime.fromtimestamp(p.stat().st_mtime, datetime.timezone.utc).isoformat()
+              try:
+                  report = json.loads(p.read_text())
+                  result["report"] = {k: report.get(k) for k in ("phase", "initialization", "epoch", "step", "epochs", "steps_per_epoch", "losses", "trainable", "updated_heads", "peak_mib", "elapsed_seconds", "reconstruction_validation")}
+              except (OSError, ValueError) as e:
+                  result["read_error"] = type(e).__name__
+          else:
+              result["status"] = "report_pending"
+          ckpts = folder / "ckpts"
+          result["checkpoint_names"] = sorted(q.name for q in ckpts.glob("misc_step*.pt"))[-3:]
+          print("NATIVE_SNAPSHOT", json.dumps(result, allow_nan=False), flush=True)
+          PY
