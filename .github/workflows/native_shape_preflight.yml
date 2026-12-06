@@ -1,0 +1,63 @@
+name: Native TRELLIS.2 shape VAE full-supervision preflight
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/native_shape_preflight.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-shape-preflight-4090
+  cancel-in-progress: false
+jobs:
+  native-shape:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 45
+    env:
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      SPARSE_CONV_BACKEND: flex_gemm
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Official full-parameter loss and update gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2"
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          export TF_OFFICIAL_ROOT="$src"
+          export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/native-shape-preflight-$GITHUB_RUN_ID"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          mkdir -p "$TF_RESULTS"
+          echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA GeForce RTX 4090" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
+          flock -w 300 9
+          "$py" - <<'PY'
+          import torch
+          assert torch.cuda.device_count() == 1
+          assert "RTX 4090" in torch.cuda.get_device_name(0)
+          free, total = torch.cuda.mem_get_info()
+          assert free >= .80 * total, "GPU occupied; refuse to disturb another experiment"
+          import lpips, nvdiffrast, utils3d
+          print("NATIVE_GPU_GUARD", torch.cuda.get_device_name(0), free, total, flush=True)
+          PY
+          "$py" -m py_compile tests/train_native_shape_preflight.py
+          "$py" -u -m tests.train_native_shape_preflight
+      - name: Publish numeric report only
+        if: always() && env.TF_RESULTS != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-shape-preflight-${{ github.run_attempt }}
+          path: ${{ env.TF_RESULTS }}/report.json
+          if-no-files-found: warn
+          retention-days: 7
