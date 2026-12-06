@@ -1,0 +1,101 @@
+name: V5 C then D hybrid and flow comparison
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/v5_cd.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v5-cd-sequential
+  cancel-in-progress: false
+jobs:
+  train:
+    name: B5-C then B5-D / RTX 4090
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 2880
+    env:
+      TF_GPU_NAME: NVIDIA GeForce RTX 4090
+      TF_VIEW_CHUNK: "16"
+      TF_RENDER_ORIGINAL: "0"
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      SPARSE_CONV_BACKEND: flex_gemm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Train C then D with immutable checkpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2"
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          export TF_OFFICIAL_ROOT="$src"
+          export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
+          export TF_B5_ROOT="$TF_PROJECT/outputs/regression/runs/v5-cd-$GITHUB_RUN_ID"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          mkdir -p "$TF_B5_ROOT"
+          echo "TF_B5_ROOT=$TF_B5_ROOT" >> "$GITHUB_ENV"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' -v wanted="$TF_GPU_NAME" '$1==wanted {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
+          flock -w 300 9
+          export TF_GPU_UUID="$gpu"
+          "$py" - <<'PY'
+          import os,subprocess,time
+          gpu=os.environ["TF_GPU_UUID"]
+          allowed="/usr/lib/sindredesklite/sindredesklite"
+          def query(fields,kind):
+              return subprocess.check_output(["nvidia-smi","-i",gpu,f"--query-{kind}={fields}","--format=csv,noheader,nounits"],text=True).strip()
+          stable=0
+          for _ in range(20):
+              free,total=map(int,query("memory.free,memory.total","gpu").split(","))
+              safe=free>=.80*total
+              context=0
+              for line in query("pid,used_memory,process_name","compute-apps").splitlines():
+                  if not line.strip():continue
+                  try:
+                      pid,mem,name=[x.strip() for x in line.split(",",2)]
+                      context+=int(mem)
+                      safe=safe and name==allowed and os.readlink(f"/proc/{int(pid)}/exe")==allowed
+                  except (ValueError,OSError):safe=False
+              safe=safe and context<=1024
+              stable=stable+1 if safe else 0
+              print("BC_GPU_GUARD",free,total,context,safe,flush=True)
+              if stable>=3:break
+              time.sleep(2 if safe else 15)
+          else:raise RuntimeError("GPU occupied by another workload")
+          PY
+          # Prefer the existing installation; if missing, compile a pinned
+          # renderer in a private directory, not in the shared ai environment.
+          if ! "$py" -c 'import torch; from pytorch3d import _C; from pytorch3d.renderer import MeshRasterizer'; then
+            deps="$(mktemp -d "$RUNNER_TEMP/b2-render.XXXXXX")"
+            trap 'rm -rf "$deps"' EXIT
+            export PYTHONPATH="$deps:$PYTHONPATH"
+            export FORCE_CUDA=1 TORCH_CUDA_ARCH_LIST=8.9 MAX_JOBS=4
+            "$py" -m pip install --disable-pip-version-check --no-deps --target "$deps" iopath==0.1.10 portalocker==2.10.1
+            "$py" -m pip install --disable-pip-version-check --no-build-isolation --no-deps --target "$deps" 'git+https://github.com/facebookresearch/pytorch3d.git@590f1630a5c83e053d7f34af2b2c0b4cb3794282'
+          fi
+          "$py" -c 'import torch,pytorch3d; from pytorch3d import _C; print("B2_RENDERER",torch.__version__,pytorch3d.__version__,torch.cuda.get_device_name(0))'
+          "$py" -c 'import torch,nvdiffrast.torch as dr; dr.RasterizeCudaContext(device="cuda"); print("B5_RENDERER",torch.cuda.get_device_name(0))'
+          "$py" -m py_compile src/v5_hybrid.py tests/train_v5_cd.py
+          for mode in c d; do
+            export TF_B5_MODE="$mode" TF_RESULTS="$TF_B5_ROOT/$mode"
+            "$py" -u -m tests.train_v5_cd
+          done
+      - name: Publish de-identified numeric report
+        if: always() && env.TF_B5_ROOT != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: v5-cd-metrics-${{ github.run_attempt }}
+          path: |
+            ${{ env.TF_B5_ROOT }}/c/report.json
+            ${{ env.TF_B5_ROOT }}/d/report.json
+          if-no-files-found: warn
+          retention-days: 7
