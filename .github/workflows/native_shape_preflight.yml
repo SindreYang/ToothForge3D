@@ -42,6 +42,13 @@ jobs:
           export CUDA_VISIBLE_DEVICES="$gpu"
           exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
           flock -w 300 9
+          # Install missing perceptual-loss dependency privately, never mutate shared ai.
+          if ! "$py" -c 'import lpips'; then
+            deps="$(mktemp -d "$RUNNER_TEMP/native-shape.XXXXXX")"
+            trap 'rm -rf "$deps"' EXIT
+            "$py" -m pip install --disable-pip-version-check --no-deps --target "$deps" lpips==0.1.4
+            export PYTHONPATH="$deps:$PYTHONPATH"
+          fi
           "$py" - <<'PY'
           import torch
           assert torch.cuda.device_count() == 1
