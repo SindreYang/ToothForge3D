@@ -17,7 +17,7 @@ jobs:
       - name: Read numeric progress without CUDA or model load
         shell: bash
         env:
-          TF_TARGET_RUN: "47647054623"
+          TF_TARGET_RUN: "47649062767"
         run: |
           set -eu
           printf 'SNAPSHOT_HOST %s RUNNER %s\n' "$(hostname)" "$RUNNER_NAME"
