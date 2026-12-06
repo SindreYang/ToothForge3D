@@ -1,4 +1,4 @@
-name: Native TRELLIS.2 shape VAE full-supervision preflight
+name: Native TRELLIS.2 shape VAE from scratch
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   native-shape:
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 45
+    timeout-minutes: 1440
     env:
       TF_PROJECT: /home/elos/project/ToothForge3D
       SPARSE_CONV_BACKEND: flex_gemm
@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Official full-parameter loss and update gate
+      - name: Official full-parameter shape training
         shell: bash
         run: |
           set -euo pipefail
@@ -33,7 +33,7 @@ jobs:
           test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
           export TF_OFFICIAL_ROOT="$src"
           export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
-          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/native-shape-preflight-$GITHUB_RUN_ID"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/native-shape-scratch-$GITHUB_RUN_ID"
           export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
           mkdir -p "$TF_RESULTS"
           echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
@@ -42,13 +42,21 @@ jobs:
           export CUDA_VISIBLE_DEVICES="$gpu"
           exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
           flock -w 300 9
-          # Install missing perceptual-loss dependency privately, never mutate shared ai.
+          # Isolated dependencies from the pinned upstream setup, no shared env mutation.
+          deps="$(mktemp -d "$RUNNER_TEMP/native-shape.XXXXXX")"
+          trap 'rm -rf "$deps"' EXIT
+          export PYTHONPATH="$deps:$PYTHONPATH"
           if ! "$py" -c 'import lpips'; then
-            deps="$(mktemp -d "$RUNNER_TEMP/native-shape.XXXXXX")"
-            trap 'rm -rf "$deps"' EXIT
             "$py" -m pip install --disable-pip-version-check --no-deps --target "$deps" lpips==0.1.4
-            export PYTHONPATH="$deps:$PYTHONPATH"
           fi
+          if ! "$py" -c 'import utils3d'; then
+            "$py" -m pip install --disable-pip-version-check --no-deps --target "$deps" git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
+          fi
+          for pkg in tensorboard easydict zstandard; do
+            if ! "$py" -c "import $pkg"; then
+              "$py" -m pip install --disable-pip-version-check --target "$deps" "$pkg"
+            fi
+          done
           "$py" - <<'PY'
           import torch
           assert torch.cuda.device_count() == 1
