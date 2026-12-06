@@ -1,4 +1,4 @@
-"""Native TRELLIS.2 shape SC-VAE restoration: real crown GPU preflight.
+"""Native TRELLIS.2 shape SC-VAE from-scratch training.
 
 Use the upstream trainer and renderer without reimplementing its losses.
 This is a stage-A reconstruction gate, NOT conditional crown generation.
@@ -12,9 +12,6 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from src.trellis_shape_vae import (
-    ENCODER_NAME, DECODER_NAME, load_official_shape_model,
-)
 from tests.prepare_v4_full50_cache import get_paths
 
 REVISION = "75fbf0183001ed9876c8dbb35de6b68552ee08bd"
@@ -89,10 +86,10 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     config = json.loads((Path(os.environ["TF_OFFICIAL_ROOT"]) / "configs/scvae/shape_vae_next_dc_f16c32_fp16.json").read_text())
     assert config["trainer"]["name"] == "ShapeVaeTrainer"
-    # Same official model checkpoints as earlier experiments, now fully trainable.
+    from trellis2 import models as native_models
     models = {
-        "encoder": load_official_shape_model(ENCODER_NAME, cache_dir=os.environ["HF_HOME"]).cuda().train().requires_grad_(True),
-        "decoder": load_official_shape_model(DECODER_NAME, cache_dir=os.environ["HF_HOME"]).cuda().train().requires_grad_(True),
+        name: getattr(native_models, spec["name"])(**spec["args"]).cuda().train()
+        for name, spec in config["models"].items()
     }
     models["decoder"].set_resolution(256)
     for model in models.values():
@@ -103,14 +100,14 @@ def main():
     args = dict(config["trainer"]["args"])
     # Effective batch 8, microbatch 1: memory-only preflight adjustment.
     # Do NOT change upstream objective weights, camera or 1024 render resolution.
-    args.update(max_steps=1, batch_size_per_gpu=8, batch_split=8)
+    args.update(max_steps=50 * 455, batch_size_per_gpu=8, batch_split=8, prefetch_data=False)
     trainer = ShapeVaeTrainer(models, train, output_dir=str(output), load_dir=None, step=None, **args)
     heads = {f"{name}.{key}": p for name, model in models.items()
              for key, p in model.named_parameters()
              if (name == "encoder" and key == "to_latent.weight")
              or (name == "decoder" and key.endswith("to_subdiv.weight"))}
     assert len(heads) == 5, tuple(heads)
-    report = {"revision": REVISION, "manifest_sha256": digest, "phase": "preflight",
+    report = {"revision": REVISION, "manifest_sha256": digest, "phase": "training", "initialization": "random", "epochs": 50, "steps_per_epoch": 455,
               "train_conditions": len(train), "validation_cases": len(held),
               "trainable": {name: sum(p.numel() for p in model.parameters()) for name, model in models.items()},
               "batch": 8, "batch_split": 8, "render_resolution": 1024,
@@ -121,48 +118,61 @@ def main():
         tmp.replace(output / "report.json")
     save()
     print("NATIVE_SETUP", json.dumps(report), flush=True)
-    # Choose eight distinct source groups; only training split.
-    seen = set()
-    indices = []
-    for i, row in enumerate(train.rows):
-        if row["group"] not in seen:
-            indices.append(i)
-            seen.add(row["group"])
-        if len(indices) == 8:
-            break
-    assert len(indices) == 8
+    # 使用官方训练器、采样器、优化器及完整损失；只自定义运行日志与验收。
+    import time
+    started = time.monotonic()
     before = {name: p.detach().clone() for name, p in heads.items()}
-    for attempt in range(8):
-        batch = train.collate_fn([train[i] for i in indices], split_size=8)
-        batch = recursive_to_device(batch, "cuda")
+    updated = set()
+    for step in range(1, args["max_steps"] + 1):
+        batch = trainer.load_data()
         log = trainer.run_step(batch)
         del batch
+        trainer.step = step
         losses = {k: float(v) for k, v in log["loss"].items()}
         assert EXPECTED_LOSSES <= losses.keys(), losses.keys()
-        finite = all(np.isfinite(v) for v in losses.values())
-        gradients = {k: float(p.grad.detach().float().norm()) if p.grad is not None else 0. for k, p in heads.items()}
-        changes = {k: float((p.detach() - before[k]).float().abs().max()) for k, p in heads.items()}
-        if finite and all(np.isfinite(v) and v > 0 for v in gradients.values()) and all(v > 0 for v in changes.values()):
-            break
-        print("NATIVE_RETRY", attempt, finite, changes, flush=True)
-    else:
-        raise RuntimeError("native loss/gradient/update preflight did not pass")
-    report.update(losses=losses, gradient_norms=gradients, parameter_updates=changes,
-                  peak_mib=torch.cuda.max_memory_allocated() / 1024**2)
-    print("NATIVE_GRADIENT_OK", json.dumps(report), flush=True)
-    # Held-out free VAE reconstruction: no GT routing or target subdivisions
-    # in the decoder. Encoder input is GT by definition of reconstruction.
-    with torch.no_grad():
-        models["encoder"].eval()
-        models["decoder"].eval()
-        item = recursive_to_device(held[0], "cuda")
-        z = models["encoder"](item["vertices"], item["intersected"])
-        mesh = models["decoder"](SparseTensor(z.feats.contiguous(), z.coords.contiguous()))[0]
-        assert len(mesh.vertices) and len(mesh.faces) and torch.isfinite(mesh.vertices).all()
-        report.update(heldout_free_reconstruction={"vertices": len(mesh.vertices), "faces": len(mesh.faces)})
-    report["phase"] = "passed_preflight"
+        if not all(np.isfinite(v) for v in losses.values()):
+            raise RuntimeError("Nonfinite native training loss")
+        if len(updated) < len(heads):
+            updated.update(k for k, p in heads.items()
+                           if bool((p.detach() != before[k]).any()))
+            if len(updated) == len(heads):
+                print("NATIVE_PARAMETER_UPDATE_OK", sorted(updated), flush=True)
+                before.clear()
+            elif step >= 32:
+                raise RuntimeError("Not all monitored heads updated: " + str(sorted(updated)))
+        if step == 1 or step % 20 == 0:
+            report.update(step=step, epoch=(step-1)//455+1, losses=losses,
+                          updated_heads=sorted(updated),
+                          peak_mib=torch.cuda.max_memory_allocated()/1024**2,
+                          elapsed_seconds=time.monotonic()-started)
+            save()
+            print("NATIVE_PROGRESS", json.dumps(report), flush=True)
+        if step % 455 == 0:
+            trainer.save(non_blocking=False)
+            print("NATIVE_CHECKPOINT", step, flush=True)
+        if step % (5*455) == 0 or step == args["max_steps"]:
+            results = []
+            with torch.no_grad():
+                for model in models.values():
+                    model.eval()
+                for i in range(len(held)):
+                    try:
+                        item = recursive_to_device(held[i], "cuda")
+                        z = models["encoder"](item["vertices"], item["intersected"])
+                        mesh = models["decoder"](SparseTensor(z.feats.contiguous(), z.coords.contiguous()))[0]
+                        results.append({"case": i+1, "vertices": len(mesh.vertices),
+                                        "faces": len(mesh.faces),
+                                        "finite": bool(torch.isfinite(mesh.vertices).all())})
+                    except (RuntimeError, ValueError, IndexError) as exc:
+                        results.append({"case": i+1, "error": type(exc).__name__})
+                for model in models.values():
+                    model.train()
+            report["reconstruction_validation"] = results
+            save()
+            print("NATIVE_VALIDATION", step, json.dumps(results), flush=True)
+    report["phase"] = "training_complete"
     save()
-    print("NATIVE_PREFLIGHT_COMPLETE", json.dumps(report), flush=True)
+    print("NATIVE_TRAINING_COMPLETE", json.dumps(report), flush=True)
 
 
 if __name__ == "__main__":
