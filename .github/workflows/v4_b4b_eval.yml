@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Read-only best and final weights inference
+      - name: Read-only best and final weights inference (gradient self-test isolated)
         shell: bash
         run: |
           set -euo pipefail
