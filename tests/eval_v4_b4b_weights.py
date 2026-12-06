@@ -86,7 +86,9 @@ def main():
     point.forward = fp32_points
     decoder = load_official_shape_model(DECODER_NAME, cache_dir=os.environ.get("HF_HOME")).cuda().eval().requires_grad_(False)
     decoder.set_resolution(RESOLUTION)
-    patch_frozen_flex_gemm()
+    # The compatibility helper includes a CUDA gradient self-test.
+    with torch.enable_grad():
+        patch_frozen_flex_gemm()
     vae = OfficialShapeVAE(torch.nn.Identity(), decoder)
     report = {"complete": False, "manifest_sha256": digest, "weights": {}, "errors": []}
     save_json(out / "summary.json", report)
