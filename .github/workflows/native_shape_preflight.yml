@@ -1,4 +1,4 @@
-name: Native TRELLIS.2 shape VAE from scratch
+name: Native TRELLIS.2 shape VAE from scratch / fused AdamW
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
@@ -16,6 +16,7 @@ jobs:
     env:
       TF_PROJECT: /home/elos/project/ToothForge3D
       SPARSE_CONV_BACKEND: flex_gemm
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       OMP_NUM_THREADS: "4"
       OPENBLAS_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
