@@ -1,0 +1,44 @@
+name: FDG topology repair isolation
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/fdg_topology_repair.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fdg-topology-repair
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 20
+    env:
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      SPARSE_CONV_BACKEND: flex_gemm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify topology-only repair on exported meshes
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2"
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          export TF_INFERENCE="$TF_PROJECT/outputs/regression/runs/dual-inference-47723928495-2"
+          export TF_RESULTS="$TF_INFERENCE/topology-repair-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA L40S" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          free="$(nvidia-smi -i "$gpu" --query-gpu=memory.free --format=csv,noheader,nounits)"
+          test "$free" -ge 12288
+          echo "FDG_REPAIR_OUTPUT $TF_RESULTS"
+          "$py" -m py_compile tests/audit_fdg_topology_repair.py
+          nice -n 10 "$py" -u -m tests.audit_fdg_topology_repair
