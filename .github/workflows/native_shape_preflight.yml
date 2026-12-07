@@ -36,8 +36,6 @@ jobs:
           export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
           # Resume only the original local checkpoint; never overwrite from scratch.
           export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/native-shape-scratch-47649062767"
-          export TF_RESUME_STEP=910
-          test -f "$TF_RESULTS/ckpts/misc_step0000910.pt"
           export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
           test -d "$TF_RESULTS"
           echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
@@ -46,6 +44,36 @@ jobs:
           export CUDA_VISIBLE_DEVICES="$gpu"
           exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
           flock -w 300 9
+          # Select the latest complete native checkpoint under the GPU lock.
+          # Never reset the training directory or silently roll back a newer
+          # incomplete checkpoint; fail closed if the latest save is partial.
+          TF_RESUME_STEP="$("$py" - <<'PY'
+          import json, os
+          from pathlib import Path
+          import zipfile
+          root = Path(os.environ["TF_RESULTS"])
+          report = json.loads((root / "report.json").read_text())
+          assert report["manifest_sha256"] == "58647014ce10d0fa33fb1486cea7933b05b471996c126fc639345d27cfba2126"
+          assert report["revision"] == "75fbf0183001ed9876c8dbb35de6b68552ee08bd"
+          assert report["phase"] == "training" and report["initialization"] == "random"
+          ckpts = root / "ckpts"
+          names = ("encoder", "decoder", "encoder_ema0.9999", "decoder_ema0.9999", "misc", "rng")
+          steps = {int(p.stem.rsplit("step", 1)[1]) for name in names
+                   for p in ckpts.glob(name + "_step*.pt")}
+          assert steps, "No native checkpoint found"
+          step = max(steps)
+          assert 2275 <= step <= int(report["step"]) and step % 455 == 0
+          for name in names:
+              p = ckpts / f"{name}_step{step:07d}.pt"
+              assert p.is_file() and p.stat().st_size > 0, f"Missing checkpoint: {p.name}"
+              # ZIP central directory is present only after torch.save finishes.
+              with zipfile.ZipFile(p) as z:
+                  assert z.namelist(), f"Empty checkpoint archive: {p.name}"
+          print(step)
+          PY
+          )"
+          export TF_RESUME_STEP
+          echo "NATIVE_RESUME_SELECTED $TF_RESUME_STEP"
           # Isolated dependencies from the pinned upstream setup, no shared env mutation.
           deps="$(mktemp -d "$RUNNER_TEMP/native-shape.XXXXXX")"
           trap 'rm -rf "$deps"' EXIT
