@@ -84,6 +84,29 @@ def main():
     assert len(train) == 3640 and len(held) == 20
     output = Path(os.environ["TF_RESULTS"])
     output.mkdir(parents=True, exist_ok=True)
+    resume_step = int(os.environ.get("TF_RESUME_STEP", "0"))
+    previous_report = None
+    if resume_step:
+        report_path = output / "report.json"
+        previous_report = json.loads(report_path.read_text())
+        assert previous_report["revision"] == REVISION
+        assert previous_report["manifest_sha256"] == digest
+        assert previous_report["initialization"] == "random"
+        assert previous_report["epochs"] == 50 and previous_report["steps_per_epoch"] == 455
+        assert previous_report["batch"] == 8 and previous_report["batch_split"] == 8
+        assert previous_report["optimizer_memory"] == "fused AdamW; CPU moment offload between updates"
+        assert previous_report["step"] >= resume_step
+        # A complete native checkpoint contains both models, both EMA models and misc.
+        suffix = f"step{resume_step:07d}.pt"
+        required = [f"{name}_{suffix}" for name in ("encoder", "decoder", "encoder_ema0.9999", "decoder_ema0.9999", "misc")]
+        for name in required:
+            p = output / "ckpts" / name
+            assert p.is_file() and p.stat().st_size > 0, f"Missing checkpoint: {name}"
+        backup = output / f"report_before_resume_{os.environ.get('GITHUB_RUN_ID', 'local')}_{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}.json"
+        assert not backup.exists()
+        backup.write_text(report_path.read_text())
+    else:
+        assert not (output / "report.json").exists(), "Existing run: explicit resume required"
     config = json.loads((Path(os.environ["TF_OFFICIAL_ROOT"]) / "configs/scvae/shape_vae_next_dc_f16c32_fp16.json").read_text())
     assert config["trainer"]["name"] == "ShapeVaeTrainer"
     from trellis2 import models as native_models
@@ -103,7 +126,13 @@ def main():
     args.update(max_steps=50 * 455, batch_size_per_gpu=8, batch_split=8, prefetch_data=False)
     # Fused AdamW avoids the full-size foreach sqrt allocation.
     args["optimizer"]["args"].update(fused=True, foreach=False)
-    trainer = ShapeVaeTrainer(models, train, output_dir=str(output), load_dir=None, step=None, **args)
+    if resume_step:
+        assert previous_report["loss_weights"] == {k: v for k, v in args.items() if k.startswith("lambda_")}
+        assert previous_report["trainable"] == {name: sum(p.numel() for p in model.parameters()) for name, model in models.items()}
+    trainer = ShapeVaeTrainer(models, train, output_dir=str(output),
+                              load_dir=str(output) if resume_step else None,
+                              step=resume_step if resume_step else None, **args)
+    assert trainer.step == resume_step
     # Offload FP32 Adam moments between updates; preserve native AdamW math.
     def restore_moments(optimizer, _args, _kwargs):
         for param, state in optimizer.state.items():
@@ -117,6 +146,8 @@ def main():
                 value = state.get(key)
                 if value is not None and value.is_cuda:
                     state[key] = value.cpu()
+    # Native load_state_dict moves moments to GPU; offload before first forward.
+    offload_moments(trainer.optimizer, (), {})
     trainer.optimizer.register_step_pre_hook(restore_moments)
     trainer.optimizer.register_step_post_hook(offload_moments)
     heads = {f"{name}.{key}": p for name, model in models.items()
@@ -130,6 +161,24 @@ def main():
               "batch": 8, "batch_split": 8, "render_resolution": 1024,
               "optimizer_memory": "fused AdamW; CPU moment offload between updates",
               "loss_weights": {k: v for k, v in args.items() if k.startswith("lambda_")}}
+    if resume_step:
+        assert trainer.optimizer.state, "Missing AdamW optimizer state"
+        assert all("exp_avg" in state and "exp_avg_sq" in state
+                   for state in trainer.optimizer.state.values())
+        sampler = trainer.data_sampler.state_dict()
+        assert sampler["epoch"] * len(train) + sampler["idx"] == resume_step * 8, sampler
+        report.update(resume_from_step=resume_step, step=resume_step,
+                      epoch=(resume_step-1)//455+1, previous_observed_step=previous_report["step"],
+                      sampler=sampler, rng_restored=False)
+        rng_file = output / "ckpts" / f"rng_step{resume_step:07d}.pt"
+        if rng_file.is_file():
+            rng = torch.load(rng_file, map_location="cpu", weights_only=False)
+            random.setstate(rng["python"])
+            np.random.set_state(rng["numpy"])
+            torch.set_rng_state(rng["torch"])
+            torch.cuda.set_rng_state(rng["cuda"])
+            report["rng_restored"] = True
+        print("NATIVE_RESUME_OK", json.dumps(report), flush=True)
     def save():
         tmp = output / "report.json.tmp"
         tmp.write_text(json.dumps(report, indent=2, allow_nan=False))
@@ -141,7 +190,7 @@ def main():
     started = time.monotonic()
     before = {name: p.detach().clone() for name, p in heads.items()}
     updated = set()
-    for step in range(1, args["max_steps"] + 1):
+    for step in range(resume_step + 1, args["max_steps"] + 1):
         batch = trainer.load_data()
         log = trainer.run_step(batch)
         del batch
@@ -156,9 +205,9 @@ def main():
             if len(updated) == len(heads):
                 print("NATIVE_PARAMETER_UPDATE_OK", sorted(updated), flush=True)
                 before.clear()
-            elif step >= 32:
+            elif step >= resume_step + 32:
                 raise RuntimeError("Not all monitored heads updated: " + str(sorted(updated)))
-        if step == 1 or step % 20 == 0:
+        if step == resume_step + 1 or step % 20 == 0:
             report.update(step=step, epoch=(step-1)//455+1, losses=losses,
                           updated_heads=sorted(updated),
                           peak_mib=torch.cuda.max_memory_allocated()/1024**2,
@@ -167,6 +216,11 @@ def main():
             print("NATIVE_PROGRESS", json.dumps(report), flush=True)
         if step == 1 or step % 455 == 0:
             trainer.save(non_blocking=False)
+            rng_path = output / "ckpts" / f"rng_step{step:07d}.pt"
+            rng_tmp = rng_path.with_suffix(".tmp")
+            torch.save(dict(python=random.getstate(), numpy=np.random.get_state(),
+                            torch=torch.get_rng_state(), cuda=torch.cuda.get_rng_state()), rng_tmp)
+            rng_tmp.replace(rng_path)
             print("NATIVE_CHECKPOINT", step, flush=True)
         if step % (5*455) == 0 or step == args["max_steps"]:
             results = []
