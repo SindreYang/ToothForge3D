@@ -71,7 +71,7 @@ def audit(v,f,m,dv,df):
     ref,dec=scene(v,f),scene(dv,df)
     a=distance(dec,samples(v,f,20261207))
     b=distance(ref,samples(dv,df,20261208))
-    # 最大值额外包含所有顶点，仍是采样上界估计而非精确 Hausdorff。
+    # 最大值额外包含所有顶点，仍只是采样最大值（真实 Hausdorff 距离的下界），不是精确 Hausdorff。
     av=distance(dec,v)
     bv=distance(ref,dv)
     curve=segments(m,np.roll(m,-1,axis=0))
