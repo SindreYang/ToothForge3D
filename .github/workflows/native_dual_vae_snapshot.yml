@@ -1,0 +1,47 @@
+name: Native dual VAE read-only snapshot
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/native_dual_vae_snapshot.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-dual-vae-snapshot
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    steps:
+      - name: Read current numeric reports
+        shell: bash
+        run: |
+          set -eu
+          printf 'SNAPSHOT_HOST %s RUNNER %s\n' "$(hostname)" "$RUNNER_NAME"
+          nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv
+          nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory --format=csv
+          python3 - <<'PY'
+          import json, datetime
+          from pathlib import Path
+          root=Path("/home/elos/project/ToothForge3D/outputs/regression/runs")
+          for name,folder in (("shape",root/"native-shape-scratch-47649062767"),("structure",root/"native-structure-vae-47820886943")):
+              p=folder/"report.json"
+              r={"model":name,"directory_exists":folder.is_dir(),"report_exists":p.is_file()}
+              if p.is_file():
+                  r["modified_utc"]=datetime.datetime.fromtimestamp(p.stat().st_mtime,datetime.timezone.utc).isoformat()
+                  data=json.loads(p.read_text())
+                  if name=="shape":
+                      r.update({k:data.get(k) for k in ("epoch","step","epochs","steps_per_epoch","losses","peak_mib","resume_from_step","rng_restored","elapsed_seconds","phase")})
+                      r["validation_cases"]=len(data.get("reconstruction_validation") or [])
+                      r["checkpoint_names"]=sorted(q.name for q in (folder/"ckpts").glob("misc_step*.pt"))[-3:]
+                  else:
+                      h=data.get("history",[])
+                      r.update({k:data.get(k) for k in ("epoch","step","epochs","batch","benchmarks","progress","complete","trainable","train","val","held")})
+                      r["latest_epoch"]=h[-1] if h else None
+                      r["last_validation"]=next((x for x in reversed(h) if x.get("validation")),None)
+                      r["checkpoint_exists"]=(folder/"last.pt").is_file()
+                      if r["checkpoint_exists"]:
+                          r["checkpoint_bytes"]=(folder/"last.pt").stat().st_size
+              print("DUAL_VAE_SNAPSHOT",json.dumps(r,allow_nan=False),flush=True)
+          PY
