@@ -1,0 +1,40 @@
+name: Native VAE exported geometry audit
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/native_export_geometry_audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-export-geometry-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 20
+    env:
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure exported PLY meshes on CPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          export TF_INFERENCE="$TF_PROJECT/outputs/regression/runs/dual-inference-47723928495-2"
+          export TF_RESULTS="$TF_INFERENCE/geometry-audit-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test -s "$TF_INFERENCE/summary.json"
+          echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          echo "NATIVE_GEOMETRY_OUTPUT $TF_RESULTS"
+          export PYTHONPATH="$GITHUB_WORKSPACE:${PYTHONPATH:-}"
+          "$py" -c 'import open3d; print("OPEN3D",open3d.__version__)'
+          "$py" -m py_compile tests/audit_native_exported_geometry.py
+          nice -n 10 "$py" -u -m tests.audit_native_exported_geometry
