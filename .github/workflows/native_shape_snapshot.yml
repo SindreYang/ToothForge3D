@@ -1,4 +1,4 @@
-name: Native shape read-only progress snapshot
+name: Dual GPU read-only training snapshot
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
@@ -34,7 +34,7 @@ jobs:
               result["modified_utc"] = datetime.datetime.fromtimestamp(p.stat().st_mtime, datetime.timezone.utc).isoformat()
               try:
                   report = json.loads(p.read_text())
-                  result["report"] = {k: report.get(k) for k in ("phase", "initialization", "epoch", "step", "epochs", "steps_per_epoch", "losses", "trainable", "updated_heads", "peak_mib", "elapsed_seconds", "reconstruction_validation")}
+                  result["report"] = {k: report.get(k) for k in ("phase", "initialization", "epoch", "step", "epochs", "steps_per_epoch", "losses", "trainable", "updated_heads", "peak_mib", "elapsed_seconds", "reconstruction_validation", "resume_from_step", "sampler", "rng_restored")}
               except (OSError, ValueError) as e:
                   result["read_error"] = type(e).__name__
           else:
@@ -42,4 +42,19 @@ jobs:
           ckpts = folder / "ckpts"
           result["checkpoint_names"] = sorted(q.name for q in ckpts.glob("misc_step*.pt"))[-3:]
           print("NATIVE_SNAPSHOT", json.dumps(result, allow_nan=False), flush=True)
+          bc = root / "v4-b4-full-vae50-47542104357"
+          p = bc / "report.json"
+          result = {"name":"B4-C", "directory_exists":bc.is_dir(), "checkpoint":(bc/"last.pt").is_file()}
+          if p.is_file():
+              result["modified_utc"] = datetime.datetime.fromtimestamp(p.stat().st_mtime, datetime.timezone.utc).isoformat()
+              try:
+                  report = json.loads(p.read_text())
+                  h = report.get("history", [])
+                  result.update(phase=report.get("phase"), complete=report.get("complete"),
+                                latest=report.get("latest"), last_epoch=h[-1] if h else None,
+                                last_validation=next((x for x in reversed(h) if x.get("geometry")),None),
+                                errors=report.get("errors"))
+              except (OSError,ValueError) as e:
+                  result["read_error"]=type(e).__name__
+          print("B4C_SNAPSHOT", json.dumps(result,allow_nan=False),flush=True)
           PY
