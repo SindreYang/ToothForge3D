@@ -1,4 +1,4 @@
-name: Native TRELLIS.2 shape VAE from scratch / fused AdamW
+name: Native TRELLIS.2 shape VAE resume / fused AdamW
 on:
   push:
     branches: [experiment/v4-geometry-direct-4090]
@@ -34,9 +34,12 @@ jobs:
           test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
           export TF_OFFICIAL_ROOT="$src"
           export HF_HOME="$TF_PROJECT/datasets/trellis2_shape_hf_cache"
-          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/native-shape-scratch-$GITHUB_RUN_ID"
+          # Resume only the original local checkpoint; never overwrite from scratch.
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/native-shape-scratch-47649062767"
+          export TF_RESUME_STEP=910
+          test -f "$TF_RESULTS/ckpts/misc_step0000910.pt"
           export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
-          mkdir -p "$TF_RESULTS"
+          test -d "$TF_RESULTS"
           echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
           gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA GeForce RTX 4090" {print $2}')"
           test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
@@ -73,7 +76,7 @@ jobs:
         if: always() && env.TF_RESULTS != ''
         uses: actions/upload-artifact@v4
         with:
-          name: native-shape-preflight-${{ github.run_attempt }}
+          name: native-shape-resume-${{ github.run_attempt }}
           path: ${{ env.TF_RESULTS }}/report.json
           if-no-files-found: warn
           retention-days: 7
