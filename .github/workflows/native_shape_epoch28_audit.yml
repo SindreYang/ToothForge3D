@@ -1,0 +1,69 @@
+name: Native Shape VAE epoch 28 full geometry audit
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/native_shape_epoch28_audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-shape-epoch28-audit
+  cancel-in-progress: false
+jobs:
+  infer:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 30
+    env:
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      SPARSE_CONV_BACKEND: flex_gemm
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Export matched held-out PLY files on local disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2"
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          export TF_OFFICIAL_ROOT="$src"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/native-shape-epoch28-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          echo "EPOCH28_OUTPUT $TF_RESULTS"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' '$1=="NVIDIA L40S" {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          # Read-only concurrent inference is capped at 15% VRAM; never acquire
+          # or modify the training lock. Abort if headroom is insufficient.
+          free="$(nvidia-smi -i "$gpu" --query-gpu=memory.free --format=csv,noheader,nounits)"
+          test "$free" -ge 15360
+          "$py" -m py_compile tests/infer_native_shape_epoch28.py
+          nice -n 10 "$py" -u -m tests.infer_native_shape_epoch28
+      - name: Audit matched raw geometry on CPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          export TF_INFERENCE="$TF_RESULTS"
+          export TF_RESULTS="$TF_INFERENCE/geometry-audit"
+          export CUDA_VISIBLE_DEVICES=""
+          export PYTHONPATH="$GITHUB_WORKSPACE:${PYTHONPATH:-}"
+          "$py" -m py_compile tests/audit_native_shape_epoch28.py
+          nice -n 10 "$py" -u -m tests.audit_native_shape_epoch28
+      - name: Publish numeric report only
+        if: always() && env.TF_RESULTS != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: epoch28-geometry-report-${{ github.run_attempt }}
+          path: |
+            ${{ env.TF_RESULTS }}/summary.json
+            ${{ env.TF_RESULTS }}/geometry-audit/report.json
+          if-no-files-found: warn
+          retention-days: 7
