@@ -27,9 +27,9 @@ SIGMA=1e-5
 
 
 class ConditionalFlow(nn.Module):
-    def __init__(self):
+    def __init__(self, *, compact=False):
         super().__init__()
-        self.flow=build_native_flow("structure")
+        self.flow=build_native_flow("structure", compact=compact)
         self.condition=build_shape_condition_encoder(image_dim=768)
         self.proj=nn.Linear(512,1024)
         # PTv3 部分与已有真实牙弓实验保持 FP32，避免稀疏算子 AMP 类型不匹配。
@@ -147,13 +147,13 @@ def validate(model,dec,z,occ,data,index,held,out,epoch):
             **{str(s):{k:float(np.mean([r[str(s)][k] for r in results])) for k in ("iou","precision","recall")} for s in (64,16)}}
 
 
-def main():
+def main(*, compact=False):
     assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)
     torch.manual_seed(SEED);random.seed(SEED);np.random.seed(SEED)
     torch.set_float32_matmul_precision("high")
     out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
     digest,source_hash,z,occ,dec,data,index,train,held=get_data()
-    model=ConditionalFlow().cuda()
+    model=ConditionalFlow(compact=compact).cuda()
     # 保留已训练 VAE 作为本阶段固定数据编码/验收工具；所有 Flow 和条件网络参数可训练。
     params=list(model.parameters())
     assert all(p.requires_grad for p in params)
@@ -161,10 +161,22 @@ def main():
     opt=torch.optim.AdamW(params,lr=1e-4,weight_decay=.01,betas=(.9,.95),eps=1e-8,fused=True)
     clip=AdaptiveGradClipper(max_norm=1.,clip_percentile=95)
     contract={"manifest_sha256":digest,"revision":REVISION,"source_vae_sha256":source_hash,"initialization":"random","epochs":EPOCHS,
-              "flow":get_native_flow_config("structure"),"trainable":sum(p.numel() for p in params),"train":len(train),"held":len(held),
+              "flow":get_native_flow_config("structure", compact=compact),"trainable":sum(p.numel() for p in params),"train":len(train),"held":len(held),
               "loss":"official flow matching MSE, logitNormal(1,1), sigma_min=1e-5, CFG dropout=.1",
               "condition":"FDI, margin, jaw points/labels; no real view features or explicit dimensions; trainable existing condition encoder",
               "latent":"raw posterior mean; no normalization as in official structure flow config"}
+    if compact:
+        # 对照仅改变主干容量，固定原版 batch=2 与相同更新次数。
+        contract.update(experiment="compact_structure_only", fixed_batch=2,
+                        flow_parameters=sum(p.numel() for p in model.flow.parameters()),
+                        condition_parameters=sum(p.numel() for p in model.condition.parameters())+sum(p.numel() for p in model.proj.parameters()))
+        _,same_digest,rows,_=get_paths();assert same_digest==digest
+        train20=[];seen_cases=set()
+        for i in train:
+            if rows[i]["slot"]==0 and rows[i]["source_index"] not in seen_cases:
+                train20.append(i);seen_cases.add(rows[i]["source_index"])
+            if len(train20)==20:break
+        assert len(train20)==20
     path=out/"last.pt";start=0;step=0;history=[];best=-1.
     if path.exists():
         ck=torch.load(path,map_location="cpu",weights_only=False,mmap=True)
@@ -175,6 +187,8 @@ def main():
         torch.set_rng_state(ck["cpu_rng"]);torch.cuda.set_rng_state(ck["cuda_rng"]);np.random.set_state(ck["numpy_rng"]);random.setstate(ck["python_rng"])
         del ck
         print("SF_RESUME",start,step,bs,flush=True)
+    elif compact:
+        bs=2;bench=[]
     else:
         bench=[]
         # 真实前后向测吞吐，额外预留 Adam 二阶状态及验证所需空间。
@@ -219,7 +233,9 @@ def main():
                 print("SF_PROGRESS",json.dumps(rec),flush=True)
                 save_json(out/"report.json",{**report,"progress":rec})
         rec={"epoch":epoch,"step":step,"loss":float(sums/seen),"samples_per_second":seen/(time.perf_counter()-began),"peak_mib":torch.cuda.max_memory_allocated()/2**20}
-        if epoch==1 or epoch%5==0:rec["validation"]=validate(model,dec,z,occ,data,index,held,out,epoch)
+        if epoch==1 or epoch%5==0:
+            rec["validation"]=validate(model,dec,z,occ,data,index,held,out,epoch)
+            if compact:rec["train_validation"]=validate(model,dec,z,occ,data,index,train20,out/"train_eval",epoch)
         history.append(rec);score=rec.get("validation",{}).get("16",{}).get("iou",-1);improved=score>best;best=max(best,score)
         ck={"contract":contract,"model":model.state_dict(),"ema":ema,"optimizer":opt.state_dict(),"clip":clip.state_dict(),"epoch":epoch,"step":step,"batch":bs,"benchmarks":bench,"history":history,"best":best,"cpu_rng":torch.get_rng_state(),"cuda_rng":torch.cuda.get_rng_state(),"numpy_rng":np.random.get_state(),"python_rng":random.getstate()}
         tmp=out/"last.tmp";torch.save(ck,tmp);tmp.replace(path)
