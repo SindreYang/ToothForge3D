@@ -25,7 +25,7 @@ jobs:
           import json, datetime, zipfile
           from pathlib import Path
           root=Path("/home/elos/project/ToothForge3D/outputs/regression/runs")
-          for name,folder in (("shape_flow",root/"native-shape-flow-48467892008"),("structure_flow_geometry",root/"native-structure-flow-geometry-48467646204")):
+          for name,folder in (("shape_flow",root/"native-shape-flow-48470176394"),("structure_flow_geometry",root/"native-structure-flow-geometry-48467646204")):
               p=folder/"report.json"
               r={"model":name,"directory_exists":folder.is_dir(),"report_exists":p.is_file()}
               if p.is_file():
