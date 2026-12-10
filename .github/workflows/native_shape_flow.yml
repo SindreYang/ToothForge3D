@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Validate final Shape VAE and train Shape Flow on 4090
+      - name: Validate final Shape VAE and train Shape Flow on 4090 (mesh export fix)
         shell: bash
         run: |
           set -euo pipefail
