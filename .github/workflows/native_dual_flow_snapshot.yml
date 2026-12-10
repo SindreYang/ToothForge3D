@@ -1,0 +1,51 @@
+name: Dual geometry structure and shape Flow snapshot
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/native_dual_flow_snapshot.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-dual-flow-snapshot
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    steps:
+      - name: Read current numeric reports
+        shell: bash
+        run: |
+          set -eu
+          printf 'SNAPSHOT_HOST %s RUNNER %s\n' "$(hostname)" "$RUNNER_NAME"
+          nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv
+          nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory --format=csv
+          python3 - <<'PY'
+          import json, datetime, zipfile
+          from pathlib import Path
+          root=Path("/home/elos/project/ToothForge3D/outputs/regression/runs")
+          for name,folder in (("shape_flow",root/"native-shape-flow-48467892008"),("structure_flow_geometry",root/"native-structure-flow-geometry-48467646204")):
+              p=folder/"report.json"
+              r={"model":name,"directory_exists":folder.is_dir(),"report_exists":p.is_file()}
+              if p.is_file():
+                  r["modified_utc"]=datetime.datetime.fromtimestamp(p.stat().st_mtime,datetime.timezone.utc).isoformat()
+                  data=json.loads(p.read_text())
+                  h=data.get("history",[])
+                  r.update({k:data.get(k) for k in ("epoch","step","epochs","batch","progress","complete","trainable","train","held","initialization","flow","source_vae_sha256","shape_source_step","source_sha256","geometry_weights","loss","condition","support","shape_vae_audit")})
+                  r["latest_epoch"]=h[-1] if h else None
+                  r["last_validation"]=next((x for x in reversed(h) if x.get("validation")),None)
+                  ck=folder/"last.pt"
+                  r["checkpoint_exists"]=ck.is_file()
+                  if ck.is_file():
+                      with ck.open("rb") as f:
+                          r["checkpoint_bytes"]=ck.stat().st_size
+                          try:
+                              with zipfile.ZipFile(f) as z:r["checkpoint_zip_readable"]=bool(z.namelist())
+                          except Exception:r["checkpoint_zip_readable"]=False
+              a=folder/"shape_vae_epoch50/report.json"
+              if a.is_file():
+                  audit=json.loads(a.read_text())
+                  r["shape_vae_audit"]={"complete":audit["complete"],"step":audit["checkpoint_step"],"summary":audit["summary"]}
+              print("DUAL_FLOW_SNAPSHOT",json.dumps(r,allow_nan=False),flush=True)
+          PY
