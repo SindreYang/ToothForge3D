@@ -104,7 +104,7 @@ def batch(data,ids):
     return result
 
 
-def loss_fn(model,x,cond):
+def loss_fn(model,x,cond,*,decoder=None,occupancy=None,details=None):
     # 官方 logitNormal(mean=1,std=1)，sigma_min=1e-5，CFG p_uncond=0.1。
     t=(torch.randn(len(x),device="cuda")+1).sigmoid()
     tv=t[:,None,None,None,None];eps=torch.randn_like(x)
@@ -113,7 +113,28 @@ def loss_fn(model,x,cond):
     drop=torch.rand(len(x),device="cuda")<.1
     with torch.autocast("cuda",dtype=torch.bfloat16):
         pred=model(xt.contiguous(),t*1000,cond,drop)
-    return F.mse_loss(pred.float(),target)
+    flow=F.mse_loss(pred.float(),target)
+    if decoder is None:return flow
+    # 精确恢复 x0；仅固定已训练解码器权重，保留对输入 latent 的反向传播。
+    estimate=(1-SIGMA)*xt-(SIGMA+(1-SIGMA)*tv)*pred.float()
+    with torch.autocast('cuda',dtype=torch.bfloat16):
+        logits=decoder(estimate.contiguous())
+    logits=logits.float();gt=occupancy.float()
+    assert logits.shape==gt.shape and logits.requires_grad
+    def dice(p,q):
+        p,q=p.flatten(1),q.flatten(1)
+        return 1-(2*(p*q).sum(1)+1)/(p.sum(1)+q.sum(1)+1)
+    # 每例正负类各占一半，防止稀疏表面被背景淹没。
+    pos=gt.flatten(1).sum(1).clamp_min(1);neg=(1-gt).flatten(1).sum(1).clamp_min(1)
+    bce=.5*((F.softplus(-logits)*gt).flatten(1).sum(1)/pos+(F.softplus(logits)*(1-gt)).flatten(1).sum(1)/neg)
+    d64=dice(logits.sigmoid(),gt)
+    d16=dice(F.max_pool3d(logits,4,4).sigmoid(),F.max_pool3d(gt,4,4))
+    # 无条件 CFG 样本仍保留原始 Flow 监督；几何项只约束有条件样本。
+    mask=(~drop).float();denom=mask.sum().clamp_min(1)
+    bce,d64,d16=[(v*mask).sum()/denom for v in (bce,d64,d16)]
+    if details is not None:
+        details.update(flow_mse=flow.detach(),bce64=bce.detach(),dice64=d64.detach(),dice16=d16.detach())
+    return flow+.1*(bce+d64+d16)
 
 
 @torch.no_grad()
@@ -147,13 +168,15 @@ def validate(model,dec,z,occ,data,index,held,out,epoch):
             **{str(s):{k:float(np.mean([r[str(s)][k] for r in results])) for k in ("iou","precision","recall")} for s in (64,16)}}
 
 
-def main(*, compact=False):
+def main(*, compact=False, geometry=False):
+    assert not geometry or compact
     assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)
     torch.manual_seed(SEED);random.seed(SEED);np.random.seed(SEED)
     torch.set_float32_matmul_precision("high")
     out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
     digest,source_hash,z,occ,dec,data,index,train,held=get_data()
     model=ConditionalFlow(compact=compact).cuda()
+    if geometry:dec.eval().requires_grad_(False)
     # 保留已训练 VAE 作为本阶段固定数据编码/验收工具；所有 Flow 和条件网络参数可训练。
     params=list(model.parameters())
     assert all(p.requires_grad for p in params)
@@ -177,6 +200,8 @@ def main(*, compact=False):
                 train20.append(i);seen_cases.add(rows[i]["source_index"])
             if len(train20)==20:break
         assert len(train20)==20
+    if geometry:
+        contract.update(experiment="compact_geometry_supervision",geometry_weights={"bce64":.1,"dice64":.1,"dice16":.1},geometry_target="conditional only; exact x0 estimate; fixed differentiable local Structure Decoder")
     path=out/"last.pt";start=0;step=0;history=[];best=-1.
     if path.exists():
         ck=torch.load(path,map_location="cpu",weights_only=False,mmap=True)
@@ -218,21 +243,31 @@ def main(*, compact=False):
     for epoch in range(start+1,EPOCHS+1):
         ids=np.random.default_rng(SEED+epoch).permutation(train)
         began=time.perf_counter();sums=torch.zeros((),device="cuda");seen=0
+        geom_sums={k:torch.zeros((),device='cuda') for k in ('flow_mse','bce64','dice64','dice16')} if geometry else {}
         torch.cuda.reset_peak_memory_stats()
         for pos in range(0,len(ids),bs):
             ix=ids[pos:pos+bs].tolist();b=batch(data,ix);x=z[index[ix]]
             opt.zero_grad(set_to_none=True)
-            loss=loss_fn(model,x,b)
+            details={}
+            loss=loss_fn(model,x,b,decoder=dec if geometry else None,occupancy=occ[index[ix]] if geometry else None,details=details)
             if not torch.isfinite(loss):raise RuntimeError("nonfinite flow loss")
-            loss.backward();clip(params,error_if_nonfinite=True,foreach=True);opt.step()
+            loss.backward()
+            if geometry and step==start*1820:
+                assert all(p.grad is None for p in dec.parameters())
+                assert any(p.grad is not None and bool(p.grad.abs().max()>0) for p in model.flow.parameters())
+                print('SF_GEOMETRY_GRAD_OK',flush=True)
+            clip(params,error_if_nonfinite=True,foreach=True);opt.step()
             with torch.no_grad():
                 torch._foreach_lerp_(ema,params,.0001);sums+=loss.detach()*len(ix)
+                for k,v in details.items():geom_sums[k]+=v*len(ix)
             step+=1;seen+=len(ix)
             if step%20==0 or seen==len(ids):
                 rec={"epoch":epoch,"step":step,"seen":seen,"loss":float(loss),"samples_per_second":seen/(time.perf_counter()-began),"peak_mib":torch.cuda.max_memory_allocated()/2**20}
+                if geometry:rec["loss_parts"]={k:float(v) for k,v in details.items()}
                 print("SF_PROGRESS",json.dumps(rec),flush=True)
                 save_json(out/"report.json",{**report,"progress":rec})
         rec={"epoch":epoch,"step":step,"loss":float(sums/seen),"samples_per_second":seen/(time.perf_counter()-began),"peak_mib":torch.cuda.max_memory_allocated()/2**20}
+        if geometry:rec["loss_parts"]={k:float(v/seen) for k,v in geom_sums.items()}
         if epoch==1 or epoch%5==0:
             rec["validation"]=validate(model,dec,z,occ,data,index,held,out,epoch)
             if compact:rec["train_validation"]=validate(model,dec,z,occ,data,index,train20,out/"train_eval",epoch)
