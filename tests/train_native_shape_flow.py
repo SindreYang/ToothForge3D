@@ -175,7 +175,7 @@ def validate(model,vae,rows,cache,data,ids,mean,std,out,epoch,oracle=False):
         vv=v.cpu().numpy();ff=faces.cpu().numpy()
         case=folder/f'case_{int(row["source_index"])}_FDI{row["fdi"]}'
         case.mkdir(exist_ok=True)
-        write_ply(case/"reference.ply",gt,gf);write_ply(case/"native_vae.ply" if oracle else "shape_flow.ply",vv,ff)
+        write_ply(case/"reference.ply",gt,gf);write_ply(case/("native_vae.ply" if oracle else "shape_flow.ply"),vv,ff)
         np.save(case/"margin.npy",margin)
         res=audit(gt,gf,margin,vv,ff)
         results.append({"row":i,"folder":case.name,**res})
