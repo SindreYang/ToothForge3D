@@ -1,0 +1,77 @@
+name: Dual geometry supervised UNet and direct FDG experiment
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/dual_unet_geometry_fdg.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dual-unet-geometry-fdg
+  cancel-in-progress: false
+jobs:
+  geometry-experiment:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - stage: structure
+            gpu: NVIDIA L40S
+          - stage: shape
+            gpu: NVIDIA GeForce RTX 4090
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 1440
+    env:
+      TF_STAGE: ${{ matrix.stage }}
+      TF_GPU_NAME: ${{ matrix.gpu }}
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      SPARSE_CONV_BACKEND: flex_gemm
+      ATTN_BACKEND: sdpa
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Preflight and train geometry variant
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          src="$TF_PROJECT/outputs/regression/runs/v4-full50-47378099734/TRELLIS.2"
+          test "$(git -C "$src" rev-parse HEAD)" = 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          export TF_OFFICIAL_ROOT="$src"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$src:${PYTHONPATH:-}"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/unet-geometry-fdg-$TF_STAGE-$GITHUB_RUN_ID"
+          echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          gpu="$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader | awk -F', ' -v name="$TF_GPU_NAME" '$1==name {print $2}')"
+          test "$(printf '%s\n' "$gpu" | grep -c '^GPU-')" = 1
+          export CUDA_VISIBLE_DEVICES="$gpu"
+          exec 9>"$TF_PROJECT/datasets/.gpu-${gpu}.lock"
+          flock -w 300 9
+          free="$(nvidia-smi -i "$gpu" --query-gpu=memory.free --format=csv,noheader,nounits)"
+          test "$free" -ge 20000
+          echo "GEOMETRY_EXPERIMENT_OUTPUT $TF_RESULTS"
+          # 使用原生稀疏注意力支持的后端，实际导入验证后选择。
+          if "$py" -c 'import flash_attn'; then export SPARSE_ATTN_BACKEND=flash_attn; elif "$py" -c 'import xformers.ops'; then export SPARSE_ATTN_BACKEND=xformers; else echo "No supported native sparse attention backend"; exit 1; fi
+          "$py" -m py_compile src/attention_unet3d.py src/direct_fdg.py tests/train_attention_unet3d.py tests/train_direct_fdg.py
+          if [ "$TF_STAGE" = structure ]; then
+            "$py" -m src.attention_unet3d
+            export TF_GEOMETRY=1
+            "$py" -u -m tests.train_attention_unet3d
+          else
+            "$py" -m src.direct_fdg
+            "$py" -u -m tests.train_direct_fdg
+          fi
+      - name: Publish numeric report only
+        if: always() && env.TF_RESULTS != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unet-geometry-fdg-${{ matrix.stage }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.TF_RESULTS }}/report.json
+          if-no-files-found: warn
+          retention-days: 7
