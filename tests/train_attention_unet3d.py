@@ -23,7 +23,9 @@ BS = 2
 class DirectLatentTraining:
     """对两种 latent 使用同一空间 U-Net，不引入随机采样或几何损失。"""
 
-    def __init__(self, stage):
+    def __init__(self, stage, *, geometry=False):
+        assert not geometry or stage == "structure"
+        self.geometry = geometry
         self.stage = stage
         self.out = Path(os.environ["TF_RESULTS"])
         self.out.mkdir(parents=True, exist_ok=True)
@@ -67,6 +69,11 @@ class DirectLatentTraining:
                          "support": "none for structure; true sparse support only for independent shape stage",
                          "inference": "single deterministic forward; no noise, no ODE, no CFG",
                          "optimizer": "AdamW 1e-4, betas .9/.95, wd .01, adaptive clipping, BF16 AMP; ordinary weights"}
+        if geometry:
+            self.contract.update(experiment="attention_unet3d_structure_geometry_v1",
+                                 loss="latent MSE + 0.1 balanced BCE64 + 0.1 Dice64 + 0.1 Dice16",
+                                 geometry_weights={"bce64":.1,"dice64":.1,"dice16":.1},
+                                 decoder="fixed trained Structure VAE; differentiable latent input")
         self.history = []
         self.epoch = self.step = 0
         self.best = -1. if stage == "structure" else float("inf")
@@ -144,6 +151,25 @@ class DirectLatentTraining:
         self.model.train()
         return summary
 
+    def get_loss(self, ids, pred, target):
+        """保持 latent 回归基线；可选通过固定解码器增加几何监督。"""
+        mse = F.mse_loss(pred,target)
+        if not self.geometry:
+            return mse, {}
+        with torch.autocast("cuda",dtype=torch.bfloat16):
+            logits=self.dec(pred.contiguous())
+        logits=logits.float()
+        gt=self.occ[self.index[ids]].float()
+        assert logits.shape==gt.shape and logits.requires_grad
+        pos=gt.flatten(1).sum(1).clamp_min(1)
+        neg=(1-gt).flatten(1).sum(1).clamp_min(1)
+        bce=.5*((F.softplus(-logits)*gt).flatten(1).sum(1)/pos+(F.softplus(logits)*(1-gt)).flatten(1).sum(1)/neg).mean()
+        dice64=1-((2*(logits.sigmoid()*gt).flatten(1).sum(1)+1)/(logits.sigmoid().flatten(1).sum(1)+gt.flatten(1).sum(1)+1)).mean()
+        p16=F.max_pool3d(logits,4,4).sigmoid().flatten(1)
+        q16=F.max_pool3d(gt,4,4).flatten(1)
+        dice16=1-((2*(p16*q16).sum(1)+1)/(p16.sum(1)+q16.sum(1)+1)).mean()
+        return mse+.1*(bce+dice64+dice16), {"latent_mse":mse.detach(),"bce64":bce.detach(),"dice64":dice64.detach(),"dice16":dice16.detach()}
+
     def report(self, progress=None):
         value = {**self.contract,"epoch":self.epoch,"step":self.step,"history":self.history,"complete":self.epoch==EPOCHS}
         if progress is not None:value["progress"]=progress
@@ -157,30 +183,36 @@ class DirectLatentTraining:
             ids = np.random.default_rng(SEED+epoch).permutation(self.train)
             started = time.perf_counter()
             total = torch.zeros((),device="cuda")
+            parts = {}
             seen = 0
             torch.cuda.reset_peak_memory_stats()
             for offset in range(0,len(ids),BS):
                 ix = ids[offset:offset+BS].tolist()
                 self.opt.zero_grad(set_to_none=True)
                 pred,target,_ = self.predict(ix)
-                loss = F.mse_loss(pred,target)
+                loss, details = self.get_loss(ix,pred,target)
                 assert torch.isfinite(loss)
                 loss.backward()
                 if self.step==0:
                     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in self.params)
+                    if self.geometry:
+                        assert all(p.grad is None for p in self.dec.parameters())
                     print("UNET_REAL_BATCH_OK",self.stage,tuple(pred.shape),float(loss),flush=True)
                 self.clip(self.params,error_if_nonfinite=True,foreach=True)
                 self.opt.step()
                 total += loss.detach()*len(ix);seen += len(ix);self.step += 1
+                for k,v in details.items():parts[k]=parts.get(k,torch.zeros((),device="cuda"))+v*len(ix)
                 if self.step==1 or self.step%20==0 or seen==len(ids):
                     progress = {"epoch":epoch,"step":self.step,"seen":seen,"loss":float(loss),
                                 "samples_per_second":seen/(time.perf_counter()-started),
                                 "peak_mib":torch.cuda.max_memory_allocated()/2**20}
+                    if details:progress["loss_parts"]={k:float(v) for k,v in details.items()}
                     self.report(progress)
                     print("UNET_PROGRESS",self.stage,json.dumps(progress,allow_nan=False),flush=True)
             rec = {"epoch":epoch,"step":self.step,"loss":float(total/seen),
                    "samples_per_second":seen/(time.perf_counter()-started),
                    "peak_mib":torch.cuda.max_memory_allocated()/2**20}
+            if parts:rec["loss_parts"]={k:float(v/seen) for k,v in parts.items()}
             improved=False
             if epoch==1 or epoch%5==0:
                 rec["validation"]=self.validate(self.held,epoch,"validation")
@@ -207,4 +239,4 @@ if __name__=="__main__":
     assert ("L40S" if stage=="structure" else "4090") in torch.cuda.get_device_name(0)
     torch.manual_seed(SEED);random.seed(SEED);np.random.seed(SEED)
     torch.set_float32_matmul_precision("high")
-    DirectLatentTraining(stage).run()
+    DirectLatentTraining(stage,geometry=os.environ.get("TF_GEOMETRY")=="1").run()
