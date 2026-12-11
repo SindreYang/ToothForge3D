@@ -16,6 +16,7 @@ from torch import nn
 import torch.nn.functional as F
 from src.native_flow import build_native_flow, get_native_flow_config
 from src.fdi_condition import build_shape_condition_encoder
+from src.spatial_condition import SpatialConditionEncoder
 from tests.prepare_v4_full50_cache import get_paths,save_json
 from tests.train_native_structure_vae import ARGS,REVISION
 from trellis2.models import SparseStructureEncoder,SparseStructureDecoder
@@ -27,18 +28,19 @@ SIGMA=1e-5
 
 
 class ConditionalFlow(nn.Module):
-    def __init__(self, *, compact=False):
+    def __init__(self, *, compact=False, spatial_condition=False):
         super().__init__()
         self.flow=build_native_flow("structure", compact=compact)
-        self.condition=build_shape_condition_encoder(image_dim=768)
+        self.condition=SpatialConditionEncoder() if spatial_condition else build_shape_condition_encoder(image_dim=768)
         self.proj=nn.Linear(512,1024)
         # PTv3 部分与已有真实牙弓实验保持 FP32，避免稀疏算子 AMP 类型不匹配。
-        point=self.condition.point_encoder
-        original=point.forward
-        def fp32_points(x,p):
-            with torch.autocast(device_type="cuda",enabled=False):
-                return original(x.float(),p.float())
-        point.forward=fp32_points
+        if not spatial_condition:
+            point=self.condition.point_encoder
+            original=point.forward
+            def fp32_points(x,p):
+                with torch.autocast(device_type="cuda",enabled=False):
+                    return original(x.float(),p.float())
+            point.forward=fp32_points
 
     def encode(self,batch):
         c=self.condition(**batch)
@@ -168,14 +170,15 @@ def validate(model,dec,z,occ,data,index,held,out,epoch):
             **{str(s):{k:float(np.mean([r[str(s)][k] for r in results])) for k in ("iou","precision","recall")} for s in (64,16)}}
 
 
-def main(*, compact=False, geometry=False):
+def main(*, compact=False, geometry=False, spatial_condition=False):
+    assert not spatial_condition or (compact and not geometry)
     assert not geometry or compact
     assert torch.cuda.device_count()==1 and "L40S" in torch.cuda.get_device_name(0)
     torch.manual_seed(SEED);random.seed(SEED);np.random.seed(SEED)
     torch.set_float32_matmul_precision("high")
     out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
     digest,source_hash,z,occ,dec,data,index,train,held=get_data()
-    model=ConditionalFlow(compact=compact).cuda()
+    model=ConditionalFlow(compact=compact,spatial_condition=spatial_condition).cuda()
     if geometry:dec.eval().requires_grad_(False)
     # 保留已训练 VAE 作为本阶段固定数据编码/验收工具；所有 Flow 和条件网络参数可训练。
     params=list(model.parameters())
@@ -200,6 +203,8 @@ def main(*, compact=False, geometry=False):
                 train20.append(i);seen_cases.add(rows[i]["source_index"])
             if len(train20)==20:break
         assert len(train20)==20
+    if spatial_condition:
+        contract.update(experiment="compact_spatial_condition_only",condition="same input FDI, margin, jaw points/labels; deterministic spatial bins and small MLPs")
     if geometry:
         contract.update(experiment="compact_geometry_supervision",geometry_weights={"bce64":.1,"dice64":.1,"dice16":.1},geometry_target="conditional only; exact x0 estimate; fixed differentiable local Structure Decoder")
     path=out/"last.pt";start=0;step=0;history=[];best=-1.
