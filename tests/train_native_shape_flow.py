@@ -18,6 +18,7 @@ from trellis2.modules.sparse import SparseTensor
 from trellis2.utils.grad_clip_utils import AdaptiveGradClipper
 from src.native_flow import build_native_flow, get_native_flow_config
 from src.fdi_condition import build_shape_condition_encoder
+from src.spatial_condition import SpatialConditionEncoder
 from src.trellis_shape_vae import OfficialShapeVAE
 from tests.prepare_v4_full50_cache import get_paths, save_json
 from tests.train_native_structure_flow import batch, SEED, SIGMA, REVISION
@@ -29,17 +30,18 @@ EPOCHS=50
 BS=2
 
 class ShapeFlow(nn.Module):
-    def __init__(self):
+    def __init__(self, *, spatial_condition=False):
         super().__init__()
         self.flow=build_native_flow("shape")
-        self.condition=build_shape_condition_encoder(image_dim=768)
+        self.condition=SpatialConditionEncoder() if spatial_condition else build_shape_condition_encoder(image_dim=768)
         self.proj=nn.Linear(512,1024)
-        point=self.condition.point_encoder
-        original=point.forward
-        def fp32_points(x,p):
-            with torch.autocast(device_type="cuda",enabled=False):
-                return original(x.float(),p.float())
-        point.forward=fp32_points
+        if not spatial_condition:
+            point=self.condition.point_encoder
+            original=point.forward
+            def fp32_points(x,p):
+                with torch.autocast(device_type="cuda",enabled=False):
+                    return original(x.float(),p.float())
+            point.forward=fp32_points
 
     def encode(self,cond):
         c=self.condition(**cond)
@@ -186,7 +188,7 @@ def validate(model,vae,rows,cache,data,ids,mean,std,out,epoch,oracle=False):
     print("SHAPE_VAE_FINAL_AUDIT" if oracle else "SHAPE_FLOW_VALIDATION",json.dumps(summary),flush=True)
     return summary
 
-def main():
+def main(*, spatial_condition=False):
     assert torch.cuda.device_count()==1 and "4090" in torch.cuda.get_device_name(0)
     torch.manual_seed(SEED);random.seed(SEED);np.random.seed(SEED);torch.set_float32_matmul_precision("high")
     out=Path(os.environ["TF_RESULTS"]);out.mkdir(parents=True,exist_ok=True)
@@ -198,7 +200,7 @@ def main():
     else:
         baseline=validate(None,vae,rows,cache,data,held,mean,std,out,0,True)
     torch.cuda.empty_cache()
-    model=ShapeFlow().cuda()
+    model=ShapeFlow(spatial_condition=spatial_condition).cuda()
     params=list(model.parameters());assert all(p.requires_grad for p in params)
     ema=[p.detach().clone() for p in params]
     opt=torch.optim.AdamW(params,lr=1e-4,weight_decay=.01,betas=(.9,.95),eps=1e-8,fused=True)
@@ -210,6 +212,14 @@ def main():
               "support":"true 16^3 sparse encoder support; no true features at inference",
               "condition":"same FDI, margin, jaw points/labels as structure; no actual views",
               "memory":"fixed batch2, activation checkpointing; no elastic controller"}
+    if spatial_condition:
+        contract.update(experiment="spatial_condition_only",condition="same input FDI, margin, jaw points/labels; deterministic spatial bins and small MLPs",condition_parameters=sum(p.numel() for p in model.condition.parameters())+sum(p.numel() for p in model.proj.parameters()),flow_parameters=sum(p.numel() for p in model.flow.parameters()))
+        train20=[];groups=set()
+        for i in train:
+            if rows[i]["slot"]==0 and rows[i]["group"] not in groups:
+                train20.append(i);groups.add(rows[i]["group"])
+            if len(train20)==20:break
+        assert len(train20)==20
     path=out/"last.pt";start=0;step=0;history=[];best=float("inf")
     if path.exists():
         ck=torch.load(path,map_location="cpu",mmap=True,weights_only=False);assert ck["contract"]==contract
@@ -240,7 +250,9 @@ def main():
                 print("SHAPE_FLOW_PROGRESS",json.dumps(rec),flush=True);save_json(out/"report.json",{**report,"progress":rec})
         rec={"epoch":epoch,"step":step,"loss":float(sums/seen),"samples_per_second":seen/(time.perf_counter()-began),"peak_mib":torch.cuda.max_memory_allocated()/2**20}
         if epoch==1 or epoch%5==0:
-            with torch.no_grad():rec["validation"]=validate(model,vae,rows,cache,data,held,mean,std,out,epoch)
+            with torch.no_grad():
+                rec["validation"]=validate(model,vae,rows,cache,data,held,mean,std,out,epoch)
+                if spatial_condition:rec["train_validation"]=validate(model,vae,rows,cache,data,train20,mean,std,out/"train_eval",epoch)
         history.append(rec);score=rec.get("validation",{}).get("surface_mean_mm",float("inf"));improved=score<best;best=min(best,score)
         ck={"contract":contract,"model":model.state_dict(),"ema":ema,"optimizer":opt.state_dict(),"clip":clip.state_dict(),"epoch":epoch,"step":step,"history":history,"best":best,"cpu_rng":torch.get_rng_state(),"cuda_rng":torch.cuda.get_rng_state(),"numpy_rng":np.random.get_state(),"python_rng":random.getstate()}
         tmp=out/"last.tmp";torch.save(ck,tmp);tmp.replace(path)
