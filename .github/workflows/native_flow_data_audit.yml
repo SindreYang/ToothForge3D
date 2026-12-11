@@ -1,0 +1,44 @@
+name: Native dual Flow dataset audit
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/native_flow_data_audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-flow-data-audit
+  cancel-in-progress: false
+jobs:
+  data-audit:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 30
+    env:
+      TF_PROJECT: /home/elos/project/ToothForge3D
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Audit immutable input and target cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_exe="$(command -v conda || echo "$HOME/miniconda3/bin/conda")"
+          py="$("$conda_exe" run -n ai python -c 'import sys; print(sys.executable)')"
+          export TF_RESULTS="$TF_PROJECT/outputs/regression/runs/native-flow-data-audit-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "TF_RESULTS=$TF_RESULTS" >> "$GITHUB_ENV"
+          echo "FLOW_DATA_OUTPUT $TF_RESULTS"
+          "$py" -m py_compile tests/audit_native_flow_data.py
+          "$py" -u -m tests.audit_native_flow_data
+      - name: Publish numeric report only
+        if: always() && env.TF_RESULTS != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: flow-data-audit-${{ github.run_attempt }}
+          path: ${{ env.TF_RESULTS }}/report.json
+          if-no-files-found: warn
+          retention-days: 7
