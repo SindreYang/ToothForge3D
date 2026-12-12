@@ -1,0 +1,33 @@
+name: ThreeShape Windows service host preflight
+on:
+  push:
+    branches: [experiment/v4-geometry-direct-4090]
+    paths: [.github/workflows/threeshape_service_host_preflight.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    steps:
+      - name: Inspect target host without changing configuration
+        shell: bash
+        run: |
+          set -eu
+          printf 'HOST=%s\nRUNNER=%s\n' "$(hostname)" "$RUNNER_NAME"
+          test "$(hostname)" = elos-linux-4090 || { echo "Not target host; no changes made"; exit 1; }
+          uname -srmo
+          cat /etc/os-release
+          printf 'VIRTUALIZATION='; systemd-detect-virt || true
+          printf 'CPU_VIRTUALIZATION='; grep -m1 -Eo 'vmx|svm' /proc/cpuinfo || true
+          printf 'KVM_DEVICE='; if test -c /dev/kvm; then ls -l /dev/kvm; test -r /dev/kvm && echo KVM_READABLE; test -w /dev/kvm && echo KVM_WRITABLE; else echo absent; fi
+          printf 'MEMORY\n'; free -h
+          printf 'STORAGE\n'; df -h /home/elos/project /var/lib /tmp
+          printf 'TOOLS\n'; for t in docker podman qemu-system-x86_64 virsh VBoxManage powershell.exe wsl.exe; do command -v "$t" || true; done
+          printf 'DOCKER\n'
+          if command -v docker >/dev/null; then timeout 10 docker info --format 'OSType={{.OSType}} ServerVersion={{.ServerVersion}}' || true; timeout 10 docker ps -a --format '{{.Names}} {{.Image}} {{.Status}} {{.Ports}}' || true; fi
+          printf 'VM\n'; if command -v virsh >/dev/null; then timeout 10 virsh list --all || true; fi
+          printf 'PORT54321\n'; ss -ltn 'sport = :54321' || true
+          printf 'GPU\n'; nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv || true
+          printf 'WINDOWS_INTEROP\n'; if command -v powershell.exe >/dev/null; then timeout 10 powershell.exe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString(); [Environment]::OSVersion.VersionString' || true; fi
