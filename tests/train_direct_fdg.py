@@ -24,7 +24,8 @@ RESOLUTIONS=(16,32,64,128,256)
 class DirectFDGTraining:
     """原始 FDG 真值作为监督，不作为高分辨率自由推理输入。"""
 
-    def __init__(self):
+    def __init__(self, *, interpolation="none"):
+        self.interpolation=interpolation
         root,digest,self.rows,unique=get_paths()
         self.out=Path(os.environ["TF_RESULTS"]);self.out.mkdir(parents=True,exist_ok=True)
         inventory=json.loads((root/"inventory.json").read_text())
@@ -67,7 +68,7 @@ class DirectFDGTraining:
             if len(self.train20)==20:break
         assert len(self.train)==3640 and len(self.held)==len(self.train20)==20
         torch.manual_seed(SEED)
-        self.model=DirectFDG().cuda()
+        self.model=DirectFDG(interpolation=interpolation).cuda()
         self.params=list(self.model.parameters())
         self.opt=torch.optim.AdamW(self.params,lr=1e-4,weight_decay=.01,betas=(.9,.95),eps=1e-8,fused=True)
         self.clip=AdaptiveGradClipper(max_norm=1.,clip_percentile=95)
@@ -80,6 +81,12 @@ class DirectFDGTraining:
                        "loss_weights":{"occupancy_mean":1.,"offset_l1":1.,"intersection_bce":1.},
                        "shape_vae":False,"repair":False,"threshold":.5,"geometry":"raw FDG offsets (unbounded) and intersection logits",
                        "condition":"same 4 FDI and real margin/jaw spatial grid as attention U-Net"}
+        if interpolation!="none":
+            self.contract.update(experiment="attention_unet3d_direct_fdg_grid_sample_v1",interpolation=interpolation,
+                                 grid_scales=[16] if interpolation=="single" else [4,8,16],
+                                 grid_feature_channels=[32] if interpolation=="single" else [8,8,16],
+                                 grid_sampling="trilinear at child centers, XYZ to ZYX, align_corners=False, border, FP32",
+                                 fusion="32 sampled channels + 32 parent channels, residual MLP at every level")
         self.path=self.out/"last.pt";self.epoch=self.step=0;self.history=[];self.best=float("inf")
         if self.path.exists():
             ck=torch.load(self.path,map_location="cpu",mmap=True,weights_only=False)
@@ -157,9 +164,23 @@ class DirectFDGTraining:
             except Exception as e:
                 result["error"]=str(e)
                 print("DIRECT_FDG_VALIDATION_ERROR",epoch,split,i,type(e).__name__,str(e),flush=True)
+            if self.interpolation!="none":
+                # 真值256³支撑仅用于单独的输出头诊断；不进入上述自由生成。
+                k,off,gt=self.targets([i])
+                with torch.autocast("cuda",dtype=torch.bfloat16):
+                    _,c,p,f=self.model(cond,k[16],k)
+                loc=torch.searchsorted(k[256],self.model.get_keys(c,256))
+                assert torch.equal(k[256][loc],self.model.get_keys(c,256))
+                g=gt[loc].bool();pred=f>0
+                result["head_diagnostics"]={"offset_l1_voxel":float((p-off[loc]).abs().mean()),
+                                             "flag_accuracy":float((pred==g).float().mean()),
+                                             "flag_precision":float((pred&g).sum()/pred.sum().clamp_min(1)),
+                                             "flag_recall":float((pred&g).sum()/g.sum().clamp_min(1))}
             results.append(result)
         summary={"attempted":len(ids),"valid":len(valid),"failed":len(ids)-len(valid),
                  **(summarize(valid) if valid else {"cases":0,"surface_mean_mm":None,"surface_p95_mm":None,"margin_max_mm":None,"ideal_cases":0})}
+        if self.interpolation!="none":
+            summary["head_diagnostics"]={k:float(np.mean([a["head_diagnostics"][k] for a in results])) for k in results[0]["head_diagnostics"]}
         summary["occupancy"]={}
         for r in RESOLUTIONS[1:]:
             available=[a["occupancy"][str(r)] for a in results if str(r) in a["occupancy"]]
@@ -218,7 +239,9 @@ class DirectFDGTraining:
 
 
 if __name__=="__main__":
-    assert torch.cuda.device_count()==1 and "4090" in torch.cuda.get_device_name(0)
+    interpolation=os.environ.get("TF_GRID_INTERPOLATION","none")
+    expected="L40S" if interpolation=="single" else "4090"
+    assert torch.cuda.device_count()==1 and expected in torch.cuda.get_device_name(0)
     torch.manual_seed(SEED);random.seed(SEED);np.random.seed(SEED)
     torch.set_float32_matmul_precision("high")
-    DirectFDGTraining().run()
+    DirectFDGTraining(interpolation=interpolation).run()
