@@ -119,7 +119,7 @@ class AttentionUNet3D(nn.Module):
         self.dec16 = ResidualConv3D(64, 32)
         self.out = nn.Conv3d(32, 8 if stage == "structure" else 32, 1)
 
-    def forward(self, cond, support=None):
+    def forward(self, cond, support=None, *, return_pyramid=False):
         """直接预测 latent；Shape 的支撑只能来自指定结构，不接受真实特征。"""
         x, margin = self.condition(cond)
         if self.stage == "shape":
@@ -136,9 +136,12 @@ class AttentionUNet3D(nn.Module):
         m = self.margin_projection(margin)
         t = t + self.cross_attention(self.norm_cross(t), m, m, need_weights=False)[0]
         c = self.dec4(t.transpose(1, 2).reshape_as(c))
-        y = self.dec8(torch.cat((self.up8(c), b), 1))
-        y = self.dec16(torch.cat((self.up16(y), a), 1))
-        return self.out(y)
+        y8 = self.dec8(torch.cat((self.up8(c), b), 1))
+        y16 = self.dec16(torch.cat((self.up16(y8), a), 1))
+        out = self.out(y16)
+        if return_pyramid:
+            return out, {4: c, 8: y8, 16: y16}
+        return out
 
 
 if __name__ == "__main__":
